@@ -270,8 +270,6 @@ impl<O: PineOutput> From<Num> for Value<O> {
     }
 }
 
-/// A `#RRGGBB` or `#RRGGBBAA` literal. Pine's alpha byte (FF opaque) becomes its 0-100
-/// transparency (0 opaque).
 /// Whether two numbers compare as equal. TradingView compares floats with a
 /// small relative tolerance, so a value that differs from another only by
 /// floating-point rounding (`733.92` against a computed `733.9200000000001`)
@@ -281,6 +279,8 @@ pub fn close_enough(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-10 * a.abs().max(b.abs())
 }
 
+/// A `#RRGGBB` or `#RRGGBBAA` literal. Pine's alpha byte (FF opaque) becomes its 0-100
+/// transparency (0 opaque).
 pub fn hex_color(hex: &str) -> Option<Color> {
     let digits = hex.strip_prefix('#')?;
     let byte = |i: usize| u8::from_str_radix(digits.get(i..i + 2)?, 16).ok();
