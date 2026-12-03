@@ -40,6 +40,14 @@ pub struct FootprintRow {
 pub trait DataProvider {
     fn request(&self, symbol: &str, timeframe: Timeframe) -> Result<Data, ProviderError>;
 
+    /// Changes whenever the data `request` serves has changed, e.g. a live feed
+    /// that grows as bars close. `request.security` builds its series once and
+    /// reuses it; it builds it again when this differs from when it last did.
+    /// The default, a constant, suits a fixed dataset.
+    fn version(&self) -> u64 {
+        0
+    }
+
     /// The volume footprint rows for the current bar (`request.footprint`),
     /// lowest price first. `None` — the default — means the host has no order-flow
     /// feed, so the script reads `na`.
