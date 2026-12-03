@@ -20,8 +20,16 @@ use pine_builtin_macro::BuiltinFunction;
 use pine_core::{Data, PineOutput, Timeframe};
 use pine_interpreter::{Interpreter, RuntimeError, Series, Value};
 
-/// One requested series, cached per call site so the secondary run happens once.
+/// One requested series, cached per call site so the secondary run happens once
+/// per provider version (see `DataProvider::version`).
 type SecondarySeries<O> = Rc<Vec<(i64, Value<O>)>>;
+
+/// The provider's data version now; a cached series built at another one is stale.
+fn provider_version<O: PineOutput>(ctx: &Interpreter<O>) -> u64 {
+    ctx.request_provider
+        .as_ref()
+        .map_or(0, |provider| provider.version())
+}
 
 /// request.financial(symbol, financial_id, period, ...) - A fundamental metric
 /// from the host feed; `na` when it has none.
@@ -289,6 +297,9 @@ struct RequestSecurity<O: PineOutput> {
     calc_bars_count: Option<f64>,
     #[state]
     series: Option<SecondarySeries<O>>,
+    /// The provider version `series` was built at.
+    #[state]
+    series_version: u64,
 }
 
 impl<O: PineOutput> RequestSecurity<O> {
@@ -312,9 +323,12 @@ impl<O: PineOutput> RequestSecurity<O> {
         };
         let expr = Rc::clone(expr);
 
-        // Build the requested series once, then reuse it every bar.
-        if self.series.is_none() {
+        // Build the requested series once, then reuse it every bar until the
+        // provider's data changes.
+        let version = provider_version(ctx);
+        if self.series.is_none() || self.series_version != version {
             self.series = Some(Rc::new(request_series(ctx, &self.symbol, timeframe, &expr)));
+            self.series_version = version;
         }
         let series = self.series.as_ref().expect("series built above");
         Ok(match aligned(series, current_time(ctx)) {
@@ -343,6 +357,9 @@ struct RequestSecurityLowerTf<O: PineOutput> {
     calc_bars_count: Option<f64>,
     #[state]
     series: Option<SecondarySeries<O>>,
+    /// The provider version `series` was built at.
+    #[state]
+    series_version: u64,
 }
 
 impl<O: PineOutput> RequestSecurityLowerTf<O> {
@@ -368,8 +385,10 @@ impl<O: PineOutput> RequestSecurityLowerTf<O> {
             }
         }
 
-        if self.series.is_none() {
+        let version = provider_version(ctx);
+        if self.series.is_none() || self.series_version != version {
             self.series = Some(Rc::new(request_series(ctx, &self.symbol, tf, &expr)));
+            self.series_version = version;
         }
         let series = self.series.as_ref().expect("series built above");
 

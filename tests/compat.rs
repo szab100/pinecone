@@ -69,3 +69,79 @@ fn comparisons_ignore_float_rounding() {
     let v: Vec<f64> = p.iter().map(|p| p.series).collect();
     assert_eq!(v, vec![0.0, 0.0, 1.0, 1.0, 1.0]);
 }
+
+/// A feed that grows as bars close, as a live host's does.
+#[derive(Clone)]
+struct GrowingFeed(std::rc::Rc<std::cell::RefCell<(pine_core::Data, u64)>>);
+
+impl pine_core::DataProvider for GrowingFeed {
+    fn request(
+        &self,
+        symbol: &str,
+        timeframe: pine_core::Timeframe,
+    ) -> Result<pine_core::Data, pine_core::ProviderError> {
+        let data = self.0.borrow().0.clone();
+        let last = data.bars.last().map(|b| b.time);
+        let tf = timeframe.to_millis().unwrap();
+        let mut resampled = pine_data::StaticProvider::new(data).request(symbol, timeframe)?;
+        // Serve finished bars only: the newest one is unfinished until its last minute has closed.
+        if last.is_some_and(|t| (t + 60_000) % tf != 0) {
+            resampled.bars.pop();
+        }
+        Ok(resampled)
+    }
+    fn version(&self) -> u64 {
+        self.0.borrow().1
+    }
+}
+
+#[test]
+fn request_security_follows_a_growing_feed() {
+    // 1-minute bars; the script reads the 5-minute close.
+    let source = "//@version=5\nindicator(\"t\")\nplot(request.security(syminfo.tickerid, \"5\", close), \"htf\")\n";
+    let rows: Vec<pine_core::Ohlcv> = (0..60)
+        .map(|i| {
+            let close = 100.0 + i as f64;
+            pine_core::Ohlcv {
+                time: i * 60_000,
+                open: close,
+                high: close + 1.0,
+                low: close - 1.0,
+                close,
+                volume: 1.0,
+            }
+        })
+        .collect();
+    let data = |n: usize| pine_core::Data::from_ohlcv(rows[..n].to_vec());
+    let timeframe: pine_core::Timeframe = "1".parse().unwrap();
+
+    // Replayed from scratch over all 60 bars.
+    let full = ScriptBuilder::<DefaultPineOutput>::with_code(source)
+        .with_timeframe(timeframe.clone())
+        .with_request_provider(Box::new(pine_data::StaticProvider::new(data(60))))
+        .with_data(data(60))
+        .compile()
+        .unwrap()
+        .run()
+        .unwrap()
+        .outputs;
+
+    // Started on 50 bars, then fed the last 10 one by one while the feed grows.
+    let feed = GrowingFeed(std::rc::Rc::new(std::cell::RefCell::new((data(50), 0))));
+    let mut script = ScriptBuilder::<DefaultPineOutput>::with_code(source)
+        .with_timeframe(timeframe)
+        .with_request_provider(Box::new(feed.clone()))
+        .with_data(data(50))
+        .compile()
+        .unwrap();
+    let bars = data(60).bars;
+    let mut incremental = Vec::new();
+    for (i, bar) in bars.iter().enumerate() {
+        if i >= 50 {
+            *feed.0.borrow_mut() = (data(i + 1), i as u64);
+        }
+        incremental.push(script.execute(bar, bars.last()).unwrap().plots()[0].series);
+    }
+    let replayed: Vec<f64> = full.iter().map(|o| o.plots()[0].series).collect();
+    assert_eq!(incremental[50..], replayed[50..]);
+}
