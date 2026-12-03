@@ -57,3 +57,15 @@ fn ta_tr_handles_the_first_bar_as_tradingview_does() {
     assert_eq!(first[2].series, first[3].series);
     assert!(out[1].plots()[0].series.is_finite());
 }
+
+#[test]
+fn comparisons_ignore_float_rounding() {
+    // 0.1 + 0.2 is 0.30000000000000004 in floating point; TradingView treats it as 0.3.
+    let out = run(
+        "//@version=5\nindicator(\"t\")\nx = 0.1 + 0.2\nplot(x < 0.3 ? 1 : 0, \"lt\")\nplot(x > 0.3 ? 1 : 0, \"gt\")\nplot(x == 0.3 ? 1 : 0, \"eq\")\nplot(x >= 0.3 ? 1 : 0, \"ge\")\nplot(0.29 < 0.3 ? 1 : 0, \"real\")\n",
+        2,
+    );
+    let p = out.last().unwrap().plots();
+    let v: Vec<f64> = p.iter().map(|p| p.series).collect();
+    assert_eq!(v, vec![0.0, 0.0, 1.0, 1.0, 1.0]);
+}
