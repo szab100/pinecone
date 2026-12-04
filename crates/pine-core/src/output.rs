@@ -221,13 +221,22 @@ pub struct Label {
 }
 
 /// Represents a box drawable object
+/// What one side of a `fill(...)` refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRef {
+    /// A `plot(...)`, by its index among the script's plots (call order).
+    Plot(usize),
+    /// An `hline(...)`, by its line id.
+    Hline(usize),
+}
+
 /// A `fill(...)` between two plots or hlines.
 #[derive(Clone, Debug)]
 pub struct FillObject {
-    /// Id of the first plot/hline (`None` when it was `na`).
-    pub id1: Option<usize>,
-    /// Id of the second plot/hline.
-    pub id2: Option<usize>,
+    /// The first plot/hline (`None` when it was `na`).
+    pub id1: Option<FillRef>,
+    /// The second plot/hline.
+    pub id2: Option<FillRef>,
     pub color: Option<Color>,
     pub title: String,
 }
@@ -983,6 +992,16 @@ impl DefaultPineOutput {
     /// Every live table, oldest first.
     pub fn tables(&self) -> impl Iterator<Item = (usize, &Table)> {
         sorted(&self.tables)
+    }
+
+    /// Every live polyline, oldest first.
+    pub fn polylines(&self) -> impl Iterator<Item = (usize, &PolylineObject)> {
+        sorted(&self.polylines)
+    }
+
+    /// Every live linefill, oldest first.
+    pub fn linefills(&self) -> impl Iterator<Item = (usize, &LinefillObject)> {
+        sorted(&self.linefills)
     }
 }
 

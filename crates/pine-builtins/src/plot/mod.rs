@@ -68,8 +68,34 @@ impl<O: PineOutput + PlotOutput> Plot<O> {
             metadata: HashMap::new(),
         };
 
+        // The handle `fill(...)` takes: this plot's index among the script's plots.
+        let index = ctx.output.plots().len();
         ctx.output.add_plot(plot);
-        Ok(Value::Na)
+        Ok(plot_handle(index))
+    }
+}
+
+/// The value `plot(...)` returns, which `fill(...)` reads back with [`plot_index`].
+fn plot_handle<O: PineOutput>(index: usize) -> Value<O> {
+    let fields = HashMap::from([("index".to_string(), Value::Number(index as f64))]);
+    Value::Object {
+        type_name: PLOT_HANDLE.to_string(),
+        fields: std::rc::Rc::new(std::cell::RefCell::new(fields)),
+        call: None,
+        value: None,
+    }
+}
+
+const PLOT_HANDLE: &str = "plot_id";
+
+/// The plot index in a value `plot(...)` returned.
+pub fn plot_index<O: PineOutput>(value: &Value<O>) -> Option<usize> {
+    match value {
+        Value::Object { type_name, fields, .. } if type_name == PLOT_HANDLE => match fields.borrow().get("index") {
+            Some(Value::Number(n)) => Some(*n as usize),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

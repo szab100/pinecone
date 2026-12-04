@@ -218,3 +218,17 @@ fn statements_in_a_function_run_once() {
     let sizes: Vec<f64> = out.iter().map(|o| o.plots()[0].series).collect();
     assert_eq!(sizes, vec![1.0, 2.0, 3.0]);
 }
+
+#[test]
+fn fills_know_the_plots_and_hlines_they_join() {
+    use pine_core::{FillOutput, FillRef};
+    let out = run(
+        "//@version=5\nindicator(\"t\")\nplot(close)\np1 = plot(high)\np2 = plot(low)\nh1 = hline(1)\nh2 = hline(2)\nfill(p1, p2, color = close > open ? color.green : color.red)\nfill(h1, h2)\n",
+        3,
+    );
+    let fills = out.last().unwrap().fills();
+    assert_eq!(fills.len(), 2);
+    assert_eq!((fills[0].id1, fills[0].id2), (Some(FillRef::Plot(1)), Some(FillRef::Plot(2))));
+    assert!(matches!((fills[1].id1, fills[1].id2), (Some(FillRef::Hline(a)), Some(FillRef::Hline(b))) if a != b));
+    assert!(fills[0].color.is_some());
+}
