@@ -11,6 +11,12 @@ homepage.workspace = true
 pine-core = { workspace = true }
 csv = { workspace = true }
 serde_json = { workspace = true }
-ureq = { workspace = true }
+ureq = { workspace = true, optional = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
+
+[features]
+default = ["http"]
+# The exchange sources (Binance, Kraken, Yahoo), fetched over HTTP. Off for a
+# sandbox or WebAssembly build that has no network.
+http = ["dep:ureq"]

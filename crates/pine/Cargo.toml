@@ -23,3 +23,8 @@ pine-format = { workspace = true }
 pine-lint = { workspace = true }
 eyre = { workspace = true }
 serde = { workspace = true }
+
+[features]
+default = ["http"]
+# Market data from exchanges over HTTP (see pine-data).
+http = ["pine-data/http"]
