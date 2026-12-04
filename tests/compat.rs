@@ -145,3 +145,90 @@ fn request_security_follows_a_growing_feed() {
     let replayed: Vec<f64> = full.iter().map(|o| o.plots()[0].series).collect();
     assert_eq!(incremental[50..], replayed[50..]);
 }
+
+#[test]
+fn several_statements_on_one_line() {
+    let out = run(
+        "//@version=6\nindicator(\"t\")\nf(series float src, simple int len) =>\n    var int n = 0, var float total = 0.0\n    n += 1, total += src\n    total / n + len * 0\nfloat a = 1.0, float b = 2.0\nplot(f(close, 3))\nplot(a + b)\n",
+        5,
+    );
+    let last = out.last().unwrap().plots();
+    let closes: Vec<f64> = out.iter().map(|o| o.plots()[0].series).collect();
+    assert!(closes.iter().all(|v| v.is_finite()));
+    assert_eq!(last[1].series, 3.0);
+}
+
+#[test]
+fn user_functions_take_named_arguments() {
+    let out = run(
+        "//@version=6\nindicator(\"t\")\nf(a, b = 10, c = 100) => a + b * 2 + c * 3\nplot(f(1, c = 5))\nplot(f(b = 2, a = 1))\nplot(f(1, 2, 3))\n",
+        1,
+    );
+    let p = out[0].plots();
+    assert_eq!((p[0].series, p[1].series, p[2].series), (36.0, 305.0, 14.0));
+}
+
+#[test]
+fn bad_named_arguments_to_user_functions_are_errors() {
+    for source in [
+        "//@version=6\nindicator(\"t\")\nf(a) => a\nplot(f(nope = 1))\n",
+        "//@version=6\nindicator(\"t\")\nf(a) => a\nplot(f(1, a = 2))\n",
+    ] {
+        let script = ScriptBuilder::<DefaultPineOutput>::with_code(source).with_data(pine_data::synthetic(1)).compile();
+        assert!(script.is_err() || script.unwrap().run().is_err(), "{source}");
+    }
+}
+
+#[test]
+fn a_qualifier_may_follow_var() {
+    let out = run("//@version=6\nindicator(\"t\")\nvar simple float p = 2.5\nplot(p)\n", 2);
+    assert_eq!(out[1].plots()[0].series, 2.5);
+}
+
+#[test]
+fn a_cast_may_start_a_line() {
+    let out = run(
+        "//@version=6\nindicator(\"t\")\nf(int n) =>\n    if n < 0\n        float(na)\n    else\n        float(n) * 2\nplot(f(3))\nplot(f(-1))\n",
+        1,
+    );
+    let p = out[0].plots();
+    assert_eq!(p[0].series, 6.0);
+    assert!(p[1].series.is_nan());
+}
+
+
+
+#[test]
+fn if_ending_a_function_is_its_result() {
+    let out = run(
+        "//@version=6\nindicator(\"t\")\nf(int n) =>\n    if n < 0\n        1.0\n    else if n == 0\n        5.0\n    else\n        n * 2.0\nplot(f(3))\nplot(f(0))\nplot(f(-2))\ng(int n) =>\n    if n > 0\n        7.0\nplot(g(-1))\n",
+        1,
+    );
+    let p = out[0].plots();
+    assert_eq!((p[0].series, p[1].series, p[2].series), (6.0, 5.0, 1.0));
+    assert!(p[3].series.is_nan(), "no branch ran");
+}
+
+#[test]
+fn statements_in_a_function_run_once() {
+    let out = run(
+        "//@version=6\nindicator(\"t\")\nvar a = array.new_float()\nf() =>\n    array.push(a, 1.0)\n    array.size(a)\nplot(f())\n",
+        3,
+    );
+    let sizes: Vec<f64> = out.iter().map(|o| o.plots()[0].series).collect();
+    assert_eq!(sizes, vec![1.0, 2.0, 3.0]);
+}
+
+#[test]
+fn fills_know_the_plots_and_hlines_they_join() {
+    use pine_core::{FillOutput, FillRef};
+    let out = run(
+        "//@version=5\nindicator(\"t\")\nplot(close)\np1 = plot(high)\np2 = plot(low)\nh1 = hline(1)\nh2 = hline(2)\nfill(p1, p2, color = close > open ? color.green : color.red)\nfill(h1, h2)\n",
+        3,
+    );
+    let fills = out.last().unwrap().fills();
+    assert_eq!(fills.len(), 2);
+    assert_eq!((fills[0].id1, fills[0].id2), (Some(FillRef::Plot(1)), Some(FillRef::Plot(2))));
+    assert!(matches!((fills[1].id1, fills[1].id2), (Some(FillRef::Hline(a)), Some(FillRef::Hline(b))) if a != b));
+    assert!(fills[0].color.is_some());
+}

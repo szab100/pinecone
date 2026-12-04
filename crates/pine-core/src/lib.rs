@@ -10,7 +10,7 @@ pub use bar::{Bar, Data, Ohlcv};
 pub use library::{DirLoader, FileResolver, LibraryLoader};
 pub use output::{
     AlertCondition, AlertConditionOutput, BoxOutput, Color, DefaultPineOutput, DrawingLimits,
-    DrawingOutput, Extend, FillObject, FillOutput, Frequency, FullPineOutput, GlobalContext,
+    DrawingOutput, Extend, FillObject, FillOutput, FillRef, Frequency, FullPineOutput, GlobalContext,
     GlobalOutput, HAlign, Indicator, Input, InputOutput, InputValue, Label, LabelOutput,
     LabelStyle, Library, LineObject, LineOutput, LineStyle, LinefillObject, LogEntry, LogLevel,
     LogOutput, MetadataOutput, PineBox, PineOutput, Plot, PlotOutput, Plotarrow, Plotbar,
