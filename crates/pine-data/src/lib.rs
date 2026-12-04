@@ -12,15 +12,22 @@ use pine_core::{Data, Ohlcv};
 
 mod static_provider;
 
+#[cfg(feature = "http")]
 mod binance;
+#[cfg(feature = "http")]
 mod kraken;
+#[cfg(feature = "http")]
 mod yahoo;
 
+#[cfg(feature = "http")]
 pub use binance::BinanceSource;
+#[cfg(feature = "http")]
 pub use kraken::KrakenSource;
 pub use static_provider::{resample, StaticProvider};
+#[cfg(feature = "http")]
 pub use yahoo::YahooSource;
 
+#[cfg(feature = "http")]
 pub(crate) fn fetch(url: &str) -> Result<String, DataError> {
     // This call blocks on purpose such that a Script execution
     // stays sync all the way down
@@ -39,6 +46,7 @@ pub(crate) fn fetch(url: &str) -> Result<String, DataError> {
 }
 
 /// Read a price that a provider sends as a JSON string rather than a number.
+#[cfg(feature = "http")]
 pub(crate) fn quoted(value: &serde_json::Value) -> Option<f64> {
     match value {
         serde_json::Value::String(text) => text.parse().ok(),

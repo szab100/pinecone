@@ -33,7 +33,7 @@ resolver = "2"
 [workspace.dependencies]
 pine-broker = { path = "crates/pine-broker", version = "0.2.6" }
 pine-core = { path = "crates/pine-core", version = "0.2.6" }
-pine-data = { path = "crates/pine-data", version = "0.2.6" }
+pine-data = { path = "crates/pine-data", version = "0.2.6", default-features = false }
 pine-lexer = { path = "crates/pine-lexer", version = "0.2.6" }
 pine-parser = { path = "crates/pine-parser", version = "0.2.6" }
 pine-ast = { path = "crates/pine-ast", version = "0.2.6" }
