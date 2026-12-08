@@ -232,3 +232,12 @@ fn fills_know_the_plots_and_hlines_they_join() {
     assert!(matches!((fills[1].id1, fills[1].id2), (Some(FillRef::Hline(a)), Some(FillRef::Hline(b))) if a != b));
     assert!(fills[0].color.is_some());
 }
+
+#[test]
+fn arrays_of_drawing_objects() {
+    let out = run(
+        "//@version=5\nindicator(\"t\", overlay = true)\nvar boxes = array.new<box>()\nvar lines = array.new<line>()\nvar labels = array.new<label>()\nif barstate.islast\n    array.push(boxes, box.new(bar_index - 1, high, bar_index, low))\nplot(array.size(boxes))\n",
+        5,
+    );
+    assert!(!out.is_empty());
+}
