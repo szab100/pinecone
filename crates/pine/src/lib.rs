@@ -459,8 +459,55 @@ fn parse_program(source: &str) -> Result<(Program, PineVersion), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::inputs_from_json;
-    use pine_core::InputValue;
+    use super::{inputs_from_json, ScriptBuilder};
+    use pine_core::{Bar, DefaultPineOutput, InputValue};
+    use pine_interpreter::Value;
+    use std::rc::Rc;
+
+    /// A function declaration is evaluated on every bar. Its value must be built
+    /// once, not copied from the AST each bar: the copies used to pile up in the
+    /// variable's history, so memory grew with the bars run.
+    #[test]
+    fn a_function_declaration_is_built_once_not_every_bar() {
+        let mut script = ScriptBuilder::<DefaultPineOutput>::with_code(
+            "//@version=5\nindicator(\"t\")\nf(x) =>\n    y = x + 1\n    y * 2\nplot(f(close))\n",
+        )
+        .with_data(pine_core::Data::from_ohlcv(std::iter::empty()))
+        .compile()
+        .unwrap();
+        let bar = |i: i64| Bar {
+            open: 1.0,
+            high: 2.0,
+            low: 0.5,
+            close: 1.5,
+            volume: 1.0,
+            index: i as u64,
+            time: i * 60_000,
+            is_first: i == 0,
+            is_last: false,
+            is_new: true,
+            is_confirmed: true,
+            is_history: true,
+            is_realtime: false,
+            is_last_confirmed_history: false,
+        };
+        let body = |script: &super::Script<DefaultPineOutput>| match script
+            .interpreter
+            .get_variable("f")
+        {
+            Some(Value::Function { body, .. }) => Rc::clone(body),
+            other => panic!("f is not a function: {:?}", other.is_some()),
+        };
+        script.execute(&bar(0), None).unwrap();
+        let first = body(&script);
+        for i in 1..20 {
+            script.execute(&bar(i), None).unwrap();
+        }
+        assert!(
+            Rc::ptr_eq(&first, &body(&script)),
+            "the body was copied on a later bar"
+        );
+    }
 
     #[test]
     fn decodes_input_overrides_from_json() {
