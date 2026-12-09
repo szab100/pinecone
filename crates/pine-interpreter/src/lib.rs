@@ -519,6 +519,10 @@ pub struct Interpreter<O: PineOutput> {
     /// function/variable may share a name (Pine's type and value namespaces are
     /// distinct). `Type.new` / `Type.copy` resolve here.
     user_types: HashMap<String, Value<O>>,
+    /// The function value of each declaration, built once. A declaration runs on
+    /// every bar; copying its body each time costs memory proportional to the
+    /// bars run, so it is keyed by the body's address (the AST outlives the run).
+    function_values: FastMap<usize, Value<O>>,
     /// Method registry (method_name -> Vec<MethodDef>) - can have multiple methods with same name for different types
     methods: FastMap<String, Vec<MethodDef>>,
     /// Library loader for importing external libraries
@@ -612,6 +616,7 @@ impl<O: PineOutput> Interpreter<O> {
             variables: FastMap::default(),
             frames: Vec::new(),
             user_types: HashMap::new(),
+            function_values: FastMap::default(),
             methods: FastMap::default(),
             library_loader: None,
             exports: HashMap::new(),
@@ -1367,11 +1372,7 @@ impl<O: PineOutput> Interpreter<O> {
                 export,
                 ..
             } => {
-                // Create a function value
-                let func_value = Value::Function {
-                    params: params.clone().into(),
-                    body: body.clone().into(),
-                };
+                let func_value = self.function_value(params, body);
                 self.bind(
                     name.clone(),
                     Variable {
@@ -1805,14 +1806,27 @@ impl<O: PineOutput> Interpreter<O> {
                 }
             }
 
-            Expr::Function { params, body } => {
-                // params is already Vec<FunctionParam> from the AST
-                Ok(Value::Function {
-                    params: params.clone().into(),
-                    body: body.clone().into(),
-                })
-            }
+            Expr::Function { params, body } => Ok(self.function_value(params, body)),
         }
+    }
+
+    /// The value of a function declaration or lambda, built once per declaration.
+    /// It is evaluated on every bar, and each evaluation used to copy the whole
+    /// body; the previous bar's value is also kept as history, so memory grew by
+    /// a copy of the body per bar.
+    fn function_value(&mut self, params: &[pine_ast::FunctionParam], body: &[Stmt]) -> Value<O> {
+        let build = || Value::Function {
+            params: params.into(),
+            body: body.into(),
+        };
+        if body.is_empty() {
+            // An empty body has no address of its own to key on.
+            return build();
+        }
+        self.function_values
+            .entry(body.as_ptr() as usize)
+            .or_insert_with(build)
+            .clone()
     }
 
     fn eval_literal(&self, lit: &Literal) -> Value<O> {
