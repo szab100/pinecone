@@ -19,7 +19,7 @@ use pine_broker::{
 };
 use pine_builtin_macro::BuiltinFunction;
 use pine_core::{
-    DrawingLimits, MetadataOutput, PineOutput, PineVersion, SeriesBuffer, MAX_LOOKBACK,
+    DrawingLimits, Indicator, MetadataOutput, PineOutput, PineVersion, SeriesBuffer, MAX_LOOKBACK,
 };
 use pine_interpreter::{
     Builtin, BuiltinFn, EvaluatedArg, Interpreter, ObjectFields, PerBarAdvance, RuntimeError,
@@ -43,7 +43,6 @@ const DEFAULT_INITIAL_CAPITAL: f64 = 1_000_000.0;
 #[derive(BuiltinFunction)]
 #[builtin(name = "strategy", output = MetadataOutput)]
 struct StrategyFn {
-    #[allow(dead_code)]
     title: String,
     #[arg(default = "")]
     shorttitle: String,
@@ -117,11 +116,19 @@ impl StrategyFn {
         ctx: &mut Interpreter<O>,
     ) -> Result<Value<O>, RuntimeError> {
         let count = |v: Option<f64>| v.filter(|n| n.is_finite() && *n >= 1.0).map(|n| n as usize);
-        ctx.output.set_drawing_limits(DrawingLimits {
-            labels: count(self.max_labels_count),
-            lines: count(self.max_lines_count),
-            boxes: count(self.max_boxes_count),
-            polylines: count(self.max_polylines_count),
+        ctx.output.set_indicator(Indicator {
+            title: self.title.clone(),
+            shorttitle: self.shorttitle.clone(),
+            overlay: self.overlay,
+            format: self.format.clone(),
+            precision: self.precision.map(|p| p as i64),
+            timeframe: String::new(),
+            drawing_limits: DrawingLimits {
+                labels: count(self.max_labels_count),
+                lines: count(self.max_lines_count),
+                boxes: count(self.max_boxes_count),
+                polylines: count(self.max_polylines_count),
+            },
         });
         let _ = (
             self.calc_on_order_fills,
@@ -136,14 +143,7 @@ impl StrategyFn {
             self.dynamic_requests,
             self.behind_chart,
         );
-        let _ = (
-            &self.shorttitle,
-            self.overlay,
-            &self.format,
-            self.precision,
-            &self.scale,
-            &self.currency,
-        );
+        let _ = (&self.scale, &self.currency);
 
         // Runs every bar; build the broker only once so trades accumulate.
         if ctx.broker.is_none() {
