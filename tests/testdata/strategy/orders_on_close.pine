@@ -1,0 +1,24 @@
+//@version=6
+strategy("strategy/orders_on_close", overlay = true, process_orders_on_close = true)
+// Orders fill at the close of the bar that submits them, open + 2. The script
+// sees the position from the next bar on. Closes are 297..301.
+//   bar 1: entry fills at 297
+//   bar 3: close fills at 299, a profit of 2
+
+// Bars: 5
+
+var int step = 0
+step := step + 1
+if step == 1
+    strategy.entry("L", strategy.long)
+if step == 3
+    strategy.close("L")
+
+log.info(str.tostring(strategy.position_size) + " " + str.tostring(strategy.netprofit))
+
+// Expected output:
+// 0 0
+// 1 0
+// 1 0
+// 0 2
+// 0 2

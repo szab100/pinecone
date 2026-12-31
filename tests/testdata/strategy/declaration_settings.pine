@@ -1,0 +1,25 @@
+//@version=6
+strategy("strategy/declaration_settings", overlay = true, pyramiding = 0, calc_on_order_fills = false, calc_on_every_tick = false, max_bars_back = 500, backtest_fill_limits_assumption = 1, default_qty_type = strategy.fixed, default_qty_value = 1, initial_capital = 10000, currency = currency.USD, slippage = 100, commission_type = strategy.commission.percent, commission_value = 0, process_orders_on_close = false, close_entries_rule = "ANY", margin_long = 50, margin_short = 50, explicit_plot_zorder = true, max_lines_count = 50, max_labels_count = 50, max_boxes_count = 50, calc_bars_count = 500, risk_free_rate = 2, use_bar_magnifier = false, fill_orders_on_standard_ohlc = true, max_polylines_count = 50, dynamic_requests = true, behind_chart = true)
+// Every setting of the v6 reference is accepted. Slippage of 100 ticks (1.00)
+// costs on both sides: over the last 5 bars opens are 295..299.
+//   bar 1: entry submitted
+//   bar 2: long at 296 + 1 = 297; close submitted
+//   bar 3: sold at 297 - 1 = 296, a loss of 1
+
+// Bars: 5
+
+var int step = 0
+step := step + 1
+if step == 1
+    strategy.entry("L", strategy.long, alert_message = "in", disable_alert = true)
+if step == 2
+    strategy.close("L", alert_message = "out", disable_alert = true)
+
+log.info(str.tostring(strategy.position_size) + " " + str.tostring(strategy.netprofit))
+
+// Expected output:
+// 0 0
+// 1 0
+// 0 -1
+// 0 -1
+// 0 -1

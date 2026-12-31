@@ -18,7 +18,9 @@ use pine_broker::{
     RiskRule, RiskType, Sizing, Trade,
 };
 use pine_builtin_macro::BuiltinFunction;
-use pine_core::{PineOutput, PineVersion, SeriesBuffer, MAX_LOOKBACK};
+use pine_core::{
+    DrawingLimits, MetadataOutput, PineOutput, PineVersion, SeriesBuffer, MAX_LOOKBACK,
+};
 use pine_interpreter::{
     Builtin, BuiltinFn, EvaluatedArg, Interpreter, ObjectFields, PerBarAdvance, RuntimeError,
     Series, Value,
@@ -30,11 +32,16 @@ const DEFAULT_INITIAL_CAPITAL: f64 = 1_000_000.0;
 /// strategy(title, shorttitle, overlay, ..., default_qty_type, default_qty_value,
 /// initial_capital, ..., slippage, commission_type, commission_value, ...)
 ///
-/// Only the parameters that shape the simulated broker are honoured; display
-/// and reporting-only parameters are accepted and ignored. Runs every bar, but
-/// only builds the broker on the first, so state persists across the backtest.
+/// Parameters in the reference's order. Those that shape the simulated broker
+/// are honoured; display and reporting-only ones are accepted and ignored, and
+/// so are `calc_on_every_tick` (no effect on historical bars) and, although they
+/// can change results, `calc_on_order_fills`, `use_bar_magnifier` and
+/// `close_entries_rule` (lots always close by entry id, as with `"ANY"`).
+/// Without `margin_long` / `margin_short` there are no margin calls. Runs every
+/// bar, but only builds the broker on the first, so state persists across the
+/// backtest.
 #[derive(BuiltinFunction)]
-#[builtin(name = "strategy")]
+#[builtin(name = "strategy", output = MetadataOutput)]
 struct StrategyFn {
     #[allow(dead_code)]
     title: String,
@@ -50,6 +57,14 @@ struct StrategyFn {
     scale: String,
     #[arg(default = None)]
     pyramiding: Option<f64>,
+    #[arg(default = false)]
+    calc_on_order_fills: bool,
+    #[arg(default = false)]
+    calc_on_every_tick: bool,
+    #[arg(default = None)]
+    max_bars_back: Option<f64>,
+    #[arg(default = 0.0)]
+    backtest_fill_limits_assumption: f64,
     #[arg(default = "fixed")]
     default_qty_type: String,
     #[arg(default = 1.0)]
@@ -64,10 +79,63 @@ struct StrategyFn {
     commission_type: String,
     #[arg(default = 0.0)]
     commission_value: f64,
+    #[arg(default = false)]
+    process_orders_on_close: bool,
+    #[arg(default = "FIFO")]
+    close_entries_rule: String,
+    #[arg(default = None)]
+    margin_long: Option<f64>,
+    #[arg(default = None)]
+    margin_short: Option<f64>,
+    #[arg(default = None)]
+    explicit_plot_zorder: Option<bool>,
+    #[arg(default = None)]
+    max_lines_count: Option<f64>,
+    #[arg(default = None)]
+    max_labels_count: Option<f64>,
+    #[arg(default = None)]
+    max_boxes_count: Option<f64>,
+    #[arg(default = None)]
+    calc_bars_count: Option<f64>,
+    #[arg(default = None)]
+    risk_free_rate: Option<f64>,
+    #[arg(default = false)]
+    use_bar_magnifier: bool,
+    #[arg(default = None)]
+    fill_orders_on_standard_ohlc: Option<bool>,
+    #[arg(default = None)]
+    max_polylines_count: Option<f64>,
+    #[arg(default = None)]
+    dynamic_requests: Option<bool>,
+    #[arg(default = None)]
+    behind_chart: Option<bool>,
 }
 
 impl StrategyFn {
-    fn execute<O: PineOutput>(&self, ctx: &mut Interpreter<O>) -> Result<Value<O>, RuntimeError> {
+    fn execute<O: PineOutput + MetadataOutput>(
+        &self,
+        ctx: &mut Interpreter<O>,
+    ) -> Result<Value<O>, RuntimeError> {
+        let count = |v: Option<f64>| v.filter(|n| n.is_finite() && *n >= 1.0).map(|n| n as usize);
+        ctx.output.set_drawing_limits(DrawingLimits {
+            labels: count(self.max_labels_count),
+            lines: count(self.max_lines_count),
+            boxes: count(self.max_boxes_count),
+            polylines: count(self.max_polylines_count),
+        });
+        let _ = (
+            self.calc_on_order_fills,
+            self.calc_on_every_tick,
+            self.max_bars_back,
+            &self.close_entries_rule,
+            self.explicit_plot_zorder,
+            self.calc_bars_count,
+            self.risk_free_rate,
+            self.use_bar_magnifier,
+            self.fill_orders_on_standard_ohlc,
+            self.dynamic_requests,
+            self.behind_chart,
+        );
         let _ = (
             &self.shorttitle,
             self.overlay,
@@ -89,11 +157,16 @@ impl StrategyFn {
                 });
             let config = BrokerConfig {
                 initial_capital,
-                mintick: mintick_of(ctx),
+                mintick: syminfo_number(ctx, "mintick"),
+                mincontract: syminfo_number(ctx, "mincontract"),
                 sizing: self.sizing(),
                 pyramiding: self.pyramiding.unwrap_or(0.0) as usize,
                 commission,
                 slippage: self.slippage,
+                limit_verify_ticks: self.backtest_fill_limits_assumption,
+                process_orders_on_close: self.process_orders_on_close,
+                margin_long: self.margin_long,
+                margin_short: self.margin_short,
                 timeframe: ctx.timeframe.clone(),
             };
 
@@ -129,12 +202,12 @@ impl StrategyFn {
     }
 }
 
-/// The symbol's tick size from `syminfo.mintick`, or 0 (which disables tick-based
-/// slippage and exit distances) when it is unknown.
-fn mintick_of<O: PineOutput>(ctx: &Interpreter<O>) -> f64 {
+/// A number from `syminfo`, or 0 when it is unknown. A `mintick` of 0 disables
+/// tick-based slippage and exit distances.
+fn syminfo_number<O: PineOutput>(ctx: &Interpreter<O>, name: &str) -> f64 {
     if let Some(Value::Object { fields, .. }) = ctx.get_variable("syminfo") {
-        if let Some(Value::Number(mintick)) = fields.borrow().get("mintick") {
-            return *mintick;
+        if let Some(Value::Number(number)) = fields.borrow().get(name) {
+            return *number;
         }
     }
     0.0
@@ -195,10 +268,15 @@ struct StrategyEntry {
     oca_type: String,
     #[arg(default = "")]
     comment: String,
+    #[arg(default = "")]
+    alert_message: String,
+    #[arg(default = false)]
+    disable_alert: bool,
 }
 
 impl StrategyEntry {
     fn execute<O: PineOutput>(&self, ctx: &mut Interpreter<O>) -> Result<Value<O>, RuntimeError> {
+        let _ = (&self.alert_message, self.disable_alert);
         let sizing_price = close_of(ctx);
         if let Some(broker) = ctx.broker.as_mut() {
             broker.submit(Order {
@@ -209,6 +287,7 @@ impl StrategyEntry {
                 sizing_price: Some(sizing_price),
                 kind: order_kind(self.limit, self.stop),
                 reduce_only: false,
+                at_close: false,
                 reverses: true,
                 close_target: None,
                 oca_name: non_empty(&self.oca_name),
@@ -241,10 +320,15 @@ struct StrategyOrder {
     oca_type: String,
     #[arg(default = "")]
     comment: String,
+    #[arg(default = "")]
+    alert_message: String,
+    #[arg(default = false)]
+    disable_alert: bool,
 }
 
 impl StrategyOrder {
     fn execute<O: PineOutput>(&self, ctx: &mut Interpreter<O>) -> Result<Value<O>, RuntimeError> {
+        let _ = (&self.alert_message, self.disable_alert);
         let sizing_price = close_of(ctx);
         if let Some(broker) = ctx.broker.as_mut() {
             broker.submit(Order {
@@ -255,6 +339,7 @@ impl StrategyOrder {
                 sizing_price: Some(sizing_price),
                 kind: order_kind(self.limit, self.stop),
                 reduce_only: false,
+                at_close: false,
                 reverses: false,
                 close_target: None,
                 oca_name: non_empty(&self.oca_name),
@@ -280,10 +365,17 @@ struct StrategyClose {
     qty: Option<f64>,
     #[arg(default = None)]
     qty_percent: Option<f64>,
+    #[arg(default = "")]
+    alert_message: String,
+    #[arg(default = false)]
+    immediately: bool,
+    #[arg(default = false)]
+    disable_alert: bool,
 }
 
 impl StrategyClose {
     fn execute<O: PineOutput>(&self, ctx: &mut Interpreter<O>) -> Result<Value<O>, RuntimeError> {
+        let _ = (&self.alert_message, self.disable_alert);
         if let Some(broker) = ctx.broker.as_mut() {
             // Direction is ignored for a reduce-only order — the broker closes
             // against whatever side is open — so Long is just a placeholder. The
@@ -296,6 +388,7 @@ impl StrategyClose {
                 sizing_price: None,
                 kind: OrderKind::Market,
                 reduce_only: true,
+                at_close: self.immediately,
                 reverses: false,
                 close_target: Some(self.id.clone()),
                 oca_name: None,
@@ -315,10 +408,17 @@ impl StrategyClose {
 struct StrategyCloseAll {
     #[arg(default = "")]
     comment: String,
+    #[arg(default = "")]
+    alert_message: String,
+    #[arg(default = false)]
+    immediately: bool,
+    #[arg(default = false)]
+    disable_alert: bool,
 }
 
 impl StrategyCloseAll {
     fn execute<O: PineOutput>(&self, ctx: &mut Interpreter<O>) -> Result<Value<O>, RuntimeError> {
+        let _ = (&self.alert_message, self.disable_alert);
         if let Some(broker) = ctx.broker.as_mut() {
             broker.submit(Order {
                 id: "Close all".to_string(),
@@ -328,6 +428,7 @@ impl StrategyCloseAll {
                 sizing_price: None,
                 kind: OrderKind::Market,
                 reduce_only: true,
+                at_close: self.immediately,
                 reverses: false,
                 close_target: None,
                 oca_name: None,
@@ -530,12 +631,41 @@ struct StrategyExit {
     #[arg(default = None)]
     trail_offset: Option<f64>,
     #[arg(default = "")]
+    oca_name: String,
+    #[arg(default = "")]
     comment: String,
+    #[arg(default = "")]
+    comment_profit: String,
+    #[arg(default = "")]
+    comment_loss: String,
+    #[arg(default = "")]
+    comment_trailing: String,
+    #[arg(default = "")]
+    alert_message: String,
+    #[arg(default = "")]
+    alert_profit: String,
+    #[arg(default = "")]
+    alert_loss: String,
+    #[arg(default = "")]
+    alert_trailing: String,
+    #[arg(default = false)]
+    disable_alert: bool,
 }
 
 impl StrategyExit {
     fn execute<O: PineOutput>(&self, ctx: &mut Interpreter<O>) -> Result<Value<O>, RuntimeError> {
-        let _ = &self.comment;
+        let _ = (
+            &self.oca_name,
+            &self.comment,
+            &self.comment_profit,
+            &self.comment_loss,
+            &self.comment_trailing,
+            &self.alert_message,
+            &self.alert_profit,
+            &self.alert_loss,
+            &self.alert_trailing,
+            self.disable_alert,
+        );
         if let Some(broker) = ctx.broker.as_mut() {
             broker.submit_exit(Exit {
                 limit: self.limit,
@@ -1030,7 +1160,7 @@ fn per_trade<O: PineOutput>(total: f64, count: usize) -> Value<O> {
 /// Build the `strategy` namespace object: the callable declaration, the order
 /// commands, the direction and sizing constants, and the read-only account
 /// values computed from the broker on use.
-pub fn register<O: PineOutput>(
+pub fn register<O: PineOutput + MetadataOutput>(
     _version: PineVersion,
 ) -> (Value<O>, PerBarAdvance<O>, PerBarAdvance<O>) {
     let mut fields: HashMap<String, Value<O>> = HashMap::new();

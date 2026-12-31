@@ -20,6 +20,14 @@ pub struct BarBroker<F: FillModel> {
     max_entries: usize,
     /// Tick size, so `strategy.exit` distances given in ticks become prices.
     mintick: f64,
+    /// Also fill orders at the close of the bar that submits them.
+    orders_on_close: bool,
+    /// Percent of a long / short position's value that equity must cover.
+    margin_long: Option<f64>,
+    margin_short: Option<f64>,
+    /// Smallest order size, to which a margin call's quantity is cut; 0 leaves
+    /// it as calculated.
+    mincontract: f64,
     /// The chart timeframe the strategy runs on, for annualising its metrics.
     timeframe: Timeframe,
     /// Starting capital, kept so `strategy.netprofit` can be derived from the
@@ -84,6 +92,10 @@ impl<F: FillModel> BarBroker<F> {
             sizing: Sizing::Contracts(1.0),
             max_entries: 1,
             mintick: 0.0,
+            orders_on_close: false,
+            margin_long: None,
+            margin_short: None,
+            mincontract: 0.0,
             timeframe: Timeframe::default(),
             initial: initial_capital,
             cash: initial_capital,
@@ -133,6 +145,18 @@ impl<F: FillModel> BarBroker<F> {
 
     pub fn with_pyramiding(mut self, pyramiding: usize) -> Self {
         self.max_entries = pyramiding.max(1);
+        self
+    }
+
+    pub fn with_orders_on_close(mut self, on: bool) -> Self {
+        self.orders_on_close = on;
+        self
+    }
+
+    pub fn with_margin(mut self, long: Option<f64>, short: Option<f64>, mincontract: f64) -> Self {
+        self.margin_long = long;
+        self.margin_short = short;
+        self.mincontract = mincontract;
         self
     }
 
@@ -327,13 +351,15 @@ impl<F: FillModel> BarBroker<F> {
             let hit = sl
                 .and_then(|p| self.leg_fill(OrderKind::Stop(p), exit_dir, bar))
                 .or_else(|| {
-                    trail_stop.filter(|&ts| {
-                        if dir > 0.0 {
-                            bar.low <= ts
-                        } else {
-                            bar.high >= ts
-                        }
-                    })
+                    trail_stop
+                        .filter(|&ts| {
+                            if dir > 0.0 {
+                                bar.low <= ts
+                            } else {
+                                bar.high >= ts
+                            }
+                        })
+                        .map(|ts| self.fills.slip(exit_dir, ts))
                 })
                 .or_else(|| tp.and_then(|p| self.leg_fill(OrderKind::Limit(p), exit_dir, bar)));
 
@@ -533,6 +559,39 @@ impl<F: FillModel> BarBroker<F> {
         }
     }
 
+    /// Sell (or buy back) part of a position whose margin the account no longer
+    /// covers at the bar's worst price. The quantity follows TradingView's
+    /// published steps: the shortfall over the margin ratio, in contracts, cut to
+    /// the smallest order size, times four.
+    fn check_margin(&mut self, bar: &Bar) {
+        let size = self.net_size();
+        let (percent, price) = if size > 0.0 {
+            // A fully funded long cannot be called.
+            (self.margin_long.filter(|p| *p < 100.0), bar.low)
+        } else {
+            (self.margin_short, bar.high)
+        };
+        let Some(ratio) = percent.map(|p| p / 100.0).filter(|r| *r > 0.0) else {
+            return;
+        };
+        if size == 0.0 || price <= 0.0 {
+            return;
+        }
+        let shortfall = size.abs() * price * ratio - self.equity(price);
+        if shortfall <= 0.0 {
+            return;
+        }
+        let mut cover = shortfall / ratio / price;
+        if self.mincontract > 0.0 {
+            cover = (cover / self.mincontract).trunc() * self.mincontract;
+        }
+        let quantity = (cover * 4.0).min(size.abs());
+        if quantity > 0.0 {
+            self.apply_fill(-size.signum() * quantity, price, "Margin call", None);
+            self.stats.margin_calls += 1;
+        }
+    }
+
     /// Mark equity at the bar's close, update the peaks, and enforce the
     /// equity-drop rules — cancelling and flattening on a breach.
     fn mark_and_check_risk(&mut self, bar: &Bar) {
@@ -597,6 +656,65 @@ impl<F: FillModel> BarBroker<F> {
             stats.max_contracts_short = stats.max_contracts_short.max(-size);
         }
     }
+
+    /// Fill the pending orders `takes` accepts, in submission order; a filled
+    /// order leaves the book.
+    fn fill_pending(&mut self, bar: &Bar, takes: impl Fn(&Order) -> bool) {
+        let ids: Vec<String> = self.order.clone();
+        for id in ids {
+            let Some(order) = self.pending.get(&id).cloned() else {
+                continue;
+            };
+            if !takes(&order) {
+                continue;
+            }
+            // While halted (for the run or the day), drop new entries; a
+            // reduce-only exit still fills so an open position can be closed.
+            if (self.halted || self.halted_today) && !order.reduce_only {
+                self.pending.remove(&id);
+                self.order.retain(|o| o != &id);
+                continue;
+            }
+            if self.pyramiding_blocks(&order) {
+                // The stack is full: drop the entry, as Pine rejects it.
+                self.pending.remove(&id);
+                self.order.retain(|o| o != &id);
+                continue;
+            }
+            // Once the day's fill cap is reached, no more orders fill — except a
+            // reduce-only exit of the current position. Enforced here, per fill,
+            // so orders already pending when the bar opens are capped too.
+            if !order.reduce_only {
+                if let Some(cap) = self.max_intraday_filled_orders {
+                    if self.filled_today >= cap {
+                        self.pending.remove(&id);
+                        self.order.retain(|o| o != &id);
+                        continue;
+                    }
+                }
+            }
+            let mut order = order;
+            if order.reduce_only {
+                // A closing order is submitted without a side: it trades against
+                // the position, which is also the side its slippage hurts.
+                order.direction = if self.matched_size(order.close_target.as_deref()) > 0.0 {
+                    Direction::Short
+                } else {
+                    Direction::Long
+                };
+            }
+            if let Some(price) = self.fills.fill(&order, bar) {
+                let qty = self.clamp_to_max_position(&order, self.resolve_qty(&order, price));
+                if qty != 0.0 {
+                    self.apply_fill(qty, price, &order.id, order.close_target.as_deref());
+                    self.apply_oca(&order, qty);
+                    self.filled_today += 1;
+                }
+                self.pending.remove(&id);
+                self.order.retain(|o| o != &id);
+            }
+        }
+    }
 }
 
 impl<F: FillModel> Broker for BarBroker<F> {
@@ -652,51 +770,11 @@ impl<F: FillModel> Broker for BarBroker<F> {
         self.bar_index = bar.index;
         self.roll_day(bar.time);
 
-        // Fill in submission order; a filled order leaves the book.
-        let ids: Vec<String> = self.order.clone();
-        for id in ids {
-            let Some(order) = self.pending.get(&id).cloned() else {
-                continue;
-            };
-            // While halted (for the run or the day), drop new entries; a
-            // reduce-only exit still fills so an open position can be closed.
-            if (self.halted || self.halted_today) && !order.reduce_only {
-                self.pending.remove(&id);
-                self.order.retain(|o| o != &id);
-                continue;
-            }
-            if self.pyramiding_blocks(&order) {
-                // The stack is full: drop the entry, as Pine rejects it.
-                self.pending.remove(&id);
-                self.order.retain(|o| o != &id);
-                continue;
-            }
-            // Once the day's fill cap is reached, no more orders fill — except a
-            // reduce-only exit of the current position. Enforced here, per fill,
-            // so orders already pending when the bar opens are capped too.
-            if !order.reduce_only {
-                if let Some(cap) = self.max_intraday_filled_orders {
-                    if self.filled_today >= cap {
-                        self.pending.remove(&id);
-                        self.order.retain(|o| o != &id);
-                        continue;
-                    }
-                }
-            }
-            if let Some(price) = self.fills.fill(&order, bar) {
-                let qty = self.clamp_to_max_position(&order, self.resolve_qty(&order, price));
-                if qty != 0.0 {
-                    self.apply_fill(qty, price, &order.id, order.close_target.as_deref());
-                    self.apply_oca(&order, qty);
-                    self.filled_today += 1;
-                }
-                self.pending.remove(&id);
-                self.order.retain(|o| o != &id);
-            }
-        }
-
-        // Then the protective exits, against the position those fills produced.
+        self.fill_pending(bar, |_| true);
+        // Then the protective exits, against the position those fills produced,
+        // and the margin of what is left.
         self.evaluate_exits(bar);
+        self.check_margin(bar);
 
         // Finally settle equity for the bar and enforce the equity-drop rules,
         // then take the reported figures from what settled.
@@ -757,6 +835,22 @@ impl<F: FillModel> Broker for BarBroker<F> {
     }
 
     fn post_hook(&mut self, bar: &Bar) {
+        let on_close = self.orders_on_close;
+        if on_close || self.pending.values().any(|o| o.at_close) {
+            // One more tick, at the closing price.
+            let close = Bar {
+                open: bar.close,
+                high: bar.close,
+                low: bar.close,
+                ..bar.clone()
+            };
+            self.fill_pending(&close, |o| on_close || o.at_close);
+            if on_close {
+                self.evaluate_exits(&close);
+            }
+            self.mark_and_check_risk(&close);
+            self.mark_stats(&close);
+        }
         let equity = self.equity(bar.close);
         self.stats.equity.push(equity);
         self.stats.mark_price = bar.close;
@@ -1009,8 +1103,8 @@ mod tests {
     fn a_stop_loss_in_ticks_sits_a_distance_from_the_entry() {
         // mintick 0.5, loss 4 ticks -> stop 2.0 below a long entry.
         let fills = PineFills {
-            slippage: 0.0,
             mintick: 0.5,
+            ..PineFills::default()
         };
         let mut b = BarBroker::new(fills, 10_000.0).with_mintick(0.5);
         b.submit(Order::market("L", Direction::Long, Some(1.0)));
@@ -1141,8 +1235,8 @@ mod tests {
         // mintick 0.5: activation 4 ticks (2.0) above entry, trailing 2 ticks
         // (1.0) behind the peak.
         let fills = PineFills {
-            slippage: 0.0,
             mintick: 0.5,
+            ..PineFills::default()
         };
         let mut b = BarBroker::new(fills, 10_000.0).with_mintick(0.5);
         b.submit(Order::market("L", Direction::Long, Some(1.0)));
@@ -1163,5 +1257,140 @@ mod tests {
         assert!(b.position().is_flat());
         assert_eq!(b.closed_trades().len(), 1);
         assert_eq!(b.equity(104.0), 10_004.0);
+    }
+
+    /// Two ticks of 0.5 against the order.
+    fn slipping() -> BarBroker<PineFills> {
+        let fills = PineFills {
+            slippage: 2.0,
+            mintick: 0.5,
+            ..PineFills::default()
+        };
+        BarBroker::new(fills, 10_000.0).with_mintick(0.5)
+    }
+
+    fn close(id: &str) -> Order {
+        Order {
+            reduce_only: true,
+            reverses: false,
+            close_target: Some(id.into()),
+            ..Order::market(id, Direction::Long, None)
+        }
+    }
+
+    #[test]
+    fn slippage_costs_on_both_sides_of_a_trade() {
+        for (side, entry, exit) in [
+            (Direction::Long, 101.0, 99.0),
+            (Direction::Short, 99.0, 101.0),
+        ] {
+            let mut b = slipping();
+            b.submit(Order::market("E", side, Some(1.0)));
+            b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+            b.submit(close("E"));
+            b.advance(&bar(1, 100.0, 100.0, 100.0, 100.0));
+            let trade = &b.closed_trades()[0];
+            assert_eq!((trade.entry_price, trade.exit_price), (entry, Some(exit)));
+            assert_eq!(b.equity(100.0), 9_998.0);
+        }
+    }
+
+    #[test]
+    fn slippage_spares_limits_and_charges_trailing_stops() {
+        let mut b = slipping();
+        b.submit(Order {
+            kind: OrderKind::Limit(98.0),
+            ..Order::market("L", Direction::Long, Some(1.0))
+        });
+        b.advance(&bar(0, 100.0, 101.0, 97.0, 100.0));
+        assert_eq!(b.position().avg_price, 98.0);
+
+        // Armed at 100, the trail follows the high of 110 one point behind.
+        b.submit_exit(Exit {
+            trail_points: Some(4.0),
+            trail_offset: Some(2.0),
+            ..Exit::resting("X", Some("L".into()), None, None)
+        });
+        b.advance(&bar(1, 100.0, 110.0, 100.0, 105.0));
+        assert_eq!(b.closed_trades()[0].exit_price, Some(108.0)); // 109 - 1
+    }
+
+    #[test]
+    fn a_limit_can_need_price_to_move_past_it() {
+        let fills = PineFills {
+            mintick: 0.5,
+            limit_verify_ticks: 2.0,
+            ..PineFills::default()
+        };
+        let mut b = BarBroker::new(fills, 10_000.0);
+        b.submit(Order {
+            kind: OrderKind::Limit(98.0),
+            ..Order::market("L", Direction::Long, Some(1.0))
+        });
+        b.advance(&bar(0, 100.0, 101.0, 97.5, 100.0));
+        assert!(b.position().is_flat());
+        b.advance(&bar(1, 100.0, 101.0, 97.0, 100.0));
+        assert_eq!(b.position().avg_price, 98.0);
+    }
+
+    #[test]
+    fn a_margin_call_sells_four_times_the_shortfall() {
+        // 200 contracts at 100 on 10,000 of equity: 50% margin, fully used.
+        let mut b = broker().with_margin(Some(50.0), None, 1.0);
+        b.submit(Order::market("L", Direction::Long, Some(200.0)));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        assert_eq!(b.stats().margin_calls, 0);
+
+        // At 98: equity 9,600, margin 9,800, short by 200. 200 / 0.5 / 98 is 4.08
+        // contracts, so 4, times four.
+        b.advance(&bar(1, 100.0, 100.0, 98.0, 99.0));
+        assert_eq!(b.stats().margin_calls, 1);
+        assert_eq!(b.position().size, 184.0);
+        assert_eq!(b.closed_trades()[0].exit_price, Some(98.0));
+    }
+
+    #[test]
+    fn a_fully_funded_long_gets_no_margin_call_and_a_short_can() {
+        let mut long = broker().with_margin(Some(100.0), Some(100.0), 1.0);
+        long.submit(Order::market("L", Direction::Long, Some(100.0)));
+        long.advance(&bar(0, 100.0, 100.0, 50.0, 60.0));
+        assert_eq!(long.stats().margin_calls, 0);
+
+        let mut short = broker().with_margin(Some(100.0), Some(100.0), 1.0);
+        short.submit(Order::market("S", Direction::Short, Some(100.0)));
+        // At 110: equity 9,000, margin 11,000. 2,000 / 110 is 18.18, so 18 x 4.
+        short.advance(&bar(0, 100.0, 110.0, 100.0, 105.0));
+        assert_eq!(short.stats().margin_calls, 1);
+        assert_eq!(short.position().size, -28.0);
+    }
+
+    #[test]
+    fn orders_on_close_fill_on_the_bar_that_submits_them() {
+        let mut b = broker().with_orders_on_close(true);
+        let first = bar(0, 100.0, 106.0, 99.0, 105.0);
+        b.advance(&first);
+        b.submit(Order::market("L", Direction::Long, Some(1.0)));
+        b.post_hook(&first);
+        let trade = b.open_trades()[0];
+        assert_eq!((trade.entry_price, trade.entry_bar), (105.0, 0));
+    }
+
+    #[test]
+    fn an_immediate_close_leaves_other_orders_for_the_next_bar() {
+        let mut b = broker();
+        b.submit(Order::market("L", Direction::Long, Some(1.0)));
+        let first = bar(0, 100.0, 106.0, 99.0, 105.0);
+        b.advance(&first);
+        b.submit(Order {
+            at_close: true,
+            ..close("L")
+        });
+        b.submit(Order::market("S", Direction::Short, Some(1.0)));
+        b.post_hook(&first);
+        assert!(b.position().is_flat());
+        assert_eq!(b.closed_trades()[0].exit_price, Some(105.0));
+        assert_eq!(b.backtest().equity, vec![10_005.0]);
+        b.advance(&bar(1, 104.0, 104.0, 104.0, 104.0));
+        assert_eq!(b.position().avg_price, 104.0);
     }
 }

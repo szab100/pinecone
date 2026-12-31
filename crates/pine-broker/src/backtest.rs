@@ -24,6 +24,9 @@ pub struct Backtest {
     pub gross_loss: f64,
     pub max_drawdown: f64,
     pub max_runup: f64,
+    /// Times the broker sold part of a position because equity no longer
+    /// covered its margin.
+    pub margin_calls: usize,
     pub win_trades: usize,
     pub loss_trades: usize,
     pub even_trades: usize,
