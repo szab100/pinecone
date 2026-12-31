@@ -213,6 +213,9 @@ pub struct Order {
     pub kind: OrderKind,
     /// True for `strategy.close`/`close_all`: only ever shrinks the position.
     pub reduce_only: bool,
+    /// Fill at the close of the bar it is submitted on rather than at the next
+    /// open (`strategy.close(immediately = true)`).
+    pub at_close: bool,
     /// `strategy.entry` reverses an opposite position and obeys pyramiding;
     /// `strategy.order` does neither.
     pub reverses: bool,
@@ -236,6 +239,7 @@ impl Order {
             sizing_price: None,
             kind: OrderKind::Market,
             reduce_only: false,
+            at_close: false,
             reverses: true,
             close_target: None,
             oca_name: None,
@@ -430,6 +434,7 @@ pub trait Broker {
             gross_loss: stats.gross_loss,
             max_drawdown: stats.max_drawdown,
             max_runup: stats.max_runup,
+            margin_calls: stats.margin_calls,
             win_trades: stats.wins,
             loss_trades: stats.losses,
             even_trades: stats.evens,
@@ -458,8 +463,20 @@ pub struct BrokerConfig {
     pub pyramiding: usize,
     /// Per-trade commission, or `None` when the script sets none.
     pub commission: Option<Commission>,
-    /// Slippage applied to fills, in ticks.
+    /// Slippage applied to market and stop fills, in ticks.
     pub slippage: f64,
+    /// Ticks price must move past a limit order's level before it fills
+    /// (`backtest_fill_limits_assumption`).
+    pub limit_verify_ticks: f64,
+    /// Also try to fill orders at the close of the bar that submits them.
+    pub process_orders_on_close: bool,
+    /// Percent of a long position's value the account must cover
+    /// (`margin_long`), or `None` to simulate no margin calls.
+    pub margin_long: Option<f64>,
+    /// As `margin_long`, for shorts.
+    pub margin_short: Option<f64>,
+    /// The symbol's smallest order size, or 0 when unknown.
+    pub mincontract: f64,
     /// The chart timeframe the strategy runs on.
     pub timeframe: Timeframe,
 }
@@ -486,6 +503,8 @@ pub struct Stats {
     pub max_runup: f64,
     pub max_drawdown_percent: f64,
     pub max_runup_percent: f64,
+    /// Times part of a position was closed for want of margin.
+    pub margin_calls: usize,
     /// Largest position (in contracts) ever held, overall and per side.
     pub max_contracts_all: f64,
     pub max_contracts_long: f64,
@@ -536,13 +555,16 @@ impl BrokerFactory for DefaultBrokerFactory {
     fn build(&self, config: &BrokerConfig) -> Box<dyn Broker> {
         let fills = PineFills {
             slippage: config.slippage,
+            limit_verify_ticks: config.limit_verify_ticks,
             mintick: config.mintick,
         };
         let mut broker = BarBroker::new(fills, config.initial_capital)
             .with_mintick(config.mintick)
             .with_sizing(config.sizing)
             .with_pyramiding(config.pyramiding)
-            .with_timeframe(config.timeframe.clone());
+            .with_timeframe(config.timeframe.clone())
+            .with_orders_on_close(config.process_orders_on_close)
+            .with_margin(config.margin_long, config.margin_short, config.mincontract);
         if let Some(commission) = config.commission {
             broker = broker.with_commission(commission);
         }
