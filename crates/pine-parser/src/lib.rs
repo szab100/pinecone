@@ -768,6 +768,7 @@ impl Parser {
 
     fn import_statement(&mut self) -> Result<Stmt, ParserError> {
         // import userName/libraryName/version as alias
+        let path_loc = self.cur_loc();
         let path = if let TokenType::Ident(p) = &self.peek().typ {
             let mut path_parts = vec![p.clone()];
             self.advance();
@@ -791,19 +792,22 @@ impl Parser {
             return Err(self.error(ParserErrorKind::ExpectedVariableName));
         };
 
-        // Expect 'as' keyword - for now we'll check for an identifier "as"
-        if let TokenType::Ident(kw) = &self.peek().typ {
-            if kw != "as" {
-                return Err(self.unexpected());
-            }
+        // `as alias` is optional: without it the library goes by its own name,
+        // the segment before the version.
+        let named = matches!(&self.peek().typ, TokenType::Ident(kw) if kw == "as");
+        let (alias, loc) = if named {
             self.advance();
+            let loc = self.cur_loc();
+            (self.expect_identifier()?, loc)
         } else {
-            return Err(self.unexpected());
-        }
-
-        // Parse alias
-        let loc = self.cur_loc();
-        let alias = self.expect_identifier()?;
+            let mut segments = path.split('/').rev();
+            let last = segments.next().unwrap_or_default();
+            let name = match segments.next() {
+                Some(name) if last.parse::<u64>().is_ok() => name,
+                _ => last,
+            };
+            (name.to_string(), path_loc)
+        };
 
         Ok(Stmt::Import { path, alias, loc })
     }

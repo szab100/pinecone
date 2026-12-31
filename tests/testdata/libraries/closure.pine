@@ -1,0 +1,16 @@
+//@version=5
+library("closure")
+import inner as i
+OFFSET = 10
+type Pt
+    float a = 3.0
+double(float x) => x * 2
+quadruple(float x) => double(double(x))
+method tripled(Pt p) => p.a * 3 + OFFSET
+export viaHelper(float x) => quadruple(x) + OFFSET
+export viaType() =>
+    Pt p = Pt.new()
+    p.tripled()
+export viaImport(float x) => i.scale(x) + OFFSET
+export withDefault(float x, int add = OFFSET) => x + add
+export method shifted(float x) => double(x) + OFFSET

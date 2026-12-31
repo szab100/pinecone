@@ -1,0 +1,32 @@
+//@version=5
+indicator("functions/methods_on_values")
+// A user method applies to plain values and collections, not only to user types;
+// a builtin of another type keeps working beside a method of the same name.
+type Box
+    float v = 2.0
+
+method doubled(float this) => this * 2
+method doubled(string this) => this + this
+method size(Box this) => this.v
+method last(array<float> this) => this.get(this.size() - 1)
+
+x = 5.0
+n = 3
+s = "ab"
+a = array.from(1.0, 7.0)
+b = Box.new()
+
+log.info(str.tostring(x.doubled()))
+log.info(str.tostring(n.doubled()))
+log.info(s.doubled())
+log.info(str.tostring(a.last()))
+log.info(str.tostring(a.size()))
+log.info(str.tostring(b.size()))
+
+// Expected output:
+// 10
+// 6
+// abab
+// 7
+// 2
+// 2

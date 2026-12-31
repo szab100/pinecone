@@ -1,0 +1,4 @@
+//@version=5
+library("ring_b")
+import ring_a as a
+export two() => 2

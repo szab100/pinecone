@@ -9,9 +9,9 @@ use pine_core::{Color, DefaultPineOutput, PineOutput, PineVersion, SeriesBuffer,
 use pine_ast::{
     walk_expr, Argument, BinOp, Expr, Literal, MethodParam, Program, Stmt, TypeField, UnOp, Visitor,
 };
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use thiserror::Error;
 
 pub use pine_core::LibraryLoader;
@@ -51,6 +51,19 @@ fn rebind<O: PineOutput>(scope: &mut FastMap<String, Variable<O>>, name: String,
             scope.insert(name, var);
         }
     }
+}
+
+/// The names a library's program declares at its top level.
+fn declared_names(program: &Program) -> impl Iterator<Item = &str> {
+    program.statements.iter().flat_map(|stmt| match stmt {
+        Stmt::VarDecl { name, .. }
+        | Stmt::FunctionDecl { name, .. }
+        | Stmt::EnumDecl { name, .. }
+        | Stmt::TypeDecl { name, .. }
+        | Stmt::Import { alias: name, .. } => vec![name.as_str()],
+        Stmt::TupleAssignment { names, .. } => names.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// Whether a binding carries history at all: const bindings (the builtin
@@ -314,6 +327,8 @@ pub enum Value<O: PineOutput> {
     Function {
         params: Rc<[pine_ast::FunctionParam]>,
         body: Rc<[Stmt]>,
+        /// The library that declared it; `None` for the script's own.
+        module: Option<ModuleRef<O>>,
     },
     BuiltinFunction(Builtin<O>), // Builtin callable plus the arguments it accepts
     /// An unevaluated expression, passed to a builtin that captured it (a lazy
@@ -647,9 +662,23 @@ impl<O: PineOutput> Value<O> {
     }
 }
 
+/// What an imported library declared. Its functions run in the importing script's
+/// interpreter and read their own helpers, constants and types from here.
+pub struct Module<O: PineOutput>(OnceCell<ModuleScope<O>>);
+
+struct ModuleScope<O: PineOutput> {
+    variables: FastMap<String, Variable<O>>,
+    types: HashMap<String, Value<O>>,
+}
+
+/// A library function's link to its module. Weak, because the module holds the
+/// function: the interpreter keeps the module alive.
+pub type ModuleRef<O> = Weak<Module<O>>;
+
 /// Method definition stored in the interpreter
 #[derive(Clone)]
-struct MethodDef {
+struct MethodDef<O: PineOutput> {
+    module: Option<ModuleRef<O>>,
     type_name: String, // The type this method belongs to (from first param's type annotation)
     params: Rc<[pine_ast::MethodParam]>,
     body: Rc<[Stmt]>,
@@ -695,7 +724,7 @@ pub struct Interpreter<O: PineOutput> {
     /// bars run, so it is keyed by the body's address (the AST outlives the run).
     function_values: FastMap<usize, Value<O>>,
     /// Method registry (method_name -> Vec<MethodDef>) - can have multiple methods with same name for different types
-    methods: FastMap<String, Vec<MethodDef>>,
+    methods: FastMap<String, Vec<MethodDef<O>>>,
     /// Library loader for importing external libraries
     pub library_loader: Option<Box<dyn LibraryLoader>>,
     /// Exported items from this module (for library mode)
@@ -707,6 +736,14 @@ pub struct Interpreter<O: PineOutput> {
     /// re-loaded, re-parsed and re-executed per bar. Also stops the per-bar
     /// method merge below from growing `methods` unboundedly.
     imported: HashMap<String, ObjectFields<O>>,
+    /// The modules of the imported libraries, those they import included.
+    modules: Vec<Rc<Module<O>>>,
+    /// The module of the library function now running.
+    module: Option<Rc<Module<O>>>,
+    /// Set while a library's own program runs: the module its functions belong to.
+    declaring: Option<Rc<Module<O>>>,
+    /// The libraries being imported, outermost first, to refuse a cycle.
+    importing: Vec<String>,
     /// Output storage for plots, labels, logs, etc.
     pub output: O,
     /// Every binding's past values, newest first: entry 0 is the previous bar.
@@ -810,6 +847,10 @@ impl<O: PineOutput> Interpreter<O> {
             variables: FastMap::default(),
             frames: Vec::new(),
             user_types: HashMap::new(),
+            modules: Vec::new(),
+            module: None,
+            declaring: None,
+            importing: Vec::new(),
             function_values: FastMap::default(),
             methods: FastMap::default(),
             library_loader: None,
@@ -1038,14 +1079,39 @@ impl<O: PineOutput> Interpreter<O> {
             .unwrap_or(Value::Na)
     }
 
-    /// Resolve `name` lexically: the executing function's own frame, then the
-    /// global scope. Pine has no closures, so the frames of the functions that
+    /// Resolve `name` lexically: the executing function's own frame, then what
+    /// its library declared if it is a library's, then the global scope. Pine has no closures, so the frames of the functions that
     /// called the current one are never visible to it.
     fn var(&self, name: &str) -> Option<&Variable<O>> {
         self.frames
             .last()
             .and_then(|frame| frame.get(name))
+            .or_else(|| self.module_scope()?.variables.get(name))
             .or_else(|| self.variables.get(name))
+    }
+
+    fn module_scope(&self) -> Option<&ModuleScope<O>> {
+        self.module.as_ref()?.0.get()
+    }
+
+    /// The type `name` names here: the running library's own, else the script's.
+    fn user_type(&self, name: &str) -> Option<&Value<O>> {
+        self.module_scope()
+            .and_then(|scope| scope.types.get(name))
+            .or_else(|| self.user_types.get(name))
+    }
+
+    /// Run a call of a function that `module` declared (`None`: the script's own).
+    fn in_module<T>(
+        &mut self,
+        module: Option<ModuleRef<O>>,
+        call: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let module = module.and_then(|module| module.upgrade());
+        let caller = std::mem::replace(&mut self.module, module);
+        let result = call(self);
+        self.module = caller;
+        result
     }
 
     /// Bind `name` in the current scope: the innermost call frame, or the
@@ -1092,7 +1158,7 @@ impl<O: PineOutput> Interpreter<O> {
 
     /// Whether `name` is a declared user-defined type.
     pub fn is_user_type(&self, name: &str) -> bool {
-        self.user_types.contains_key(name)
+        self.user_type(name).is_some()
     }
 
     /// The `member` field of a builtin namespace object (e.g. `array`'s `push`).
@@ -1505,6 +1571,12 @@ impl<O: PineOutput> Interpreter<O> {
                 let fields = if let Some(cached) = self.imported.get(path) {
                     Rc::clone(cached)
                 } else {
+                    if self.importing.contains(path) {
+                        return Err(RuntimeError::LibraryError(format!(
+                            "Library '{}' imports itself through its imports",
+                            path
+                        )));
+                    }
                     let source = match &self.library_loader {
                         Some(loader) => loader.load_library(path),
                         None => {
@@ -1538,7 +1610,30 @@ impl<O: PineOutput> Interpreter<O> {
                     for (name, value) in self.snapshot() {
                         library_interp.set_variable(&name, value);
                     }
-                    library_interp.execute(&library_program)?;
+                    // It imports with this script's loader, and its imports
+                    // count as this script's for the cycle check.
+                    let module = Rc::new(Module(OnceCell::new()));
+                    library_interp.declaring = Some(Rc::clone(&module));
+                    library_interp.importing = self.importing.clone();
+                    library_interp.importing.push(path.clone());
+                    library_interp.library_loader = self.library_loader.take();
+                    let ran = library_interp.execute(&library_program);
+                    self.library_loader = library_interp.library_loader.take();
+                    ran?;
+
+                    let variables = declared_names(&library_program)
+                        .filter_map(|name| {
+                            let var = library_interp.variables.get(name)?;
+                            // Nothing outside the library can change them.
+                            let value = var.value.clone();
+                            Some((name.to_string(), Variable::new(value, true, false)))
+                        })
+                        .collect();
+                    let types = library_interp.user_types.clone();
+                    // Set once, here: nothing else holds the cell unset.
+                    let _ = module.0.set(ModuleScope { variables, types });
+                    self.modules.push(module);
+                    self.modules.append(&mut library_interp.modules);
 
                     // Merge the library's method definitions once (not per bar,
                     // which would grow `methods` without bound).
@@ -1588,6 +1683,7 @@ impl<O: PineOutput> Interpreter<O> {
 
                 // Store the method definition
                 let method_def = MethodDef {
+                    module: self.declaring.as_ref().map(Rc::downgrade),
                     type_name,
                     params: params.clone().into(),
                     body: body.clone().into(),
@@ -1919,12 +2015,7 @@ impl<O: PineOutput> Interpreter<O> {
 
                         // Find the method that matches the object's type. Only
                         // that one definition is cloned, and its AST is shared.
-                        let obj_type = self.get_object_type_name(&obj_value)?;
-                        let method_def = self
-                            .methods
-                            .get(member)
-                            .and_then(|defs| defs.iter().find(|m| m.type_name == obj_type))
-                            .cloned();
+                        let method_def = self.method_for(member, &obj_value).cloned();
 
                         if let Some(method_def) = method_def {
                             // Evaluate the other arguments
@@ -1935,12 +2026,15 @@ impl<O: PineOutput> Interpreter<O> {
                             // Call the method (treating it like a function),
                             // threading the call site id so method-local state
                             // persists per call site.
-                            return self.call_method(
-                                &method_def.params,
-                                &method_def.body,
-                                evaluated_args,
-                                site,
-                            );
+                            let module = method_def.module.clone();
+                            return self.in_module(module, |this| {
+                                this.call_method(
+                                    &method_def.params,
+                                    &method_def.body,
+                                    evaluated_args,
+                                    site,
+                                )
+                            });
                         }
                     }
                 }
@@ -1979,10 +2073,16 @@ impl<O: PineOutput> Interpreter<O> {
 
                 // Call the function based on its type
                 match callee_value {
-                    Value::Function { params, body } => {
+                    Value::Function {
+                        params,
+                        body,
+                        module,
+                    } => {
                         // Thread the call site's lexical id so function-local
                         // state persists per call site, not per function name.
-                        self.call_user_function(&params, &body, args, evaluated_args, site)
+                        self.in_module(module, |this| {
+                            this.call_user_function(&params, &body, args, evaluated_args, site)
+                        })
                     }
                     Value::BuiltinFunction(builtin_fn) => {
                         // Pass type_args from the parsed call expression, and the
@@ -2021,9 +2121,9 @@ impl<O: PineOutput> Interpreter<O> {
                 let obj_value = match object.as_ref() {
                     Expr::Variable { name, .. }
                         if (member == "new" || member == "copy")
-                            && self.user_types.contains_key(name) =>
+                            && self.user_type(name).is_some() =>
                     {
-                        self.user_types[name].clone()
+                        self.user_type(name).cloned().unwrap_or(Value::Na)
                     }
                     _ => self.eval_expr_raw(object)?,
                 };
@@ -2069,9 +2169,11 @@ impl<O: PineOutput> Interpreter<O> {
     /// body; the previous bar's value is also kept as history, so memory grew by
     /// a copy of the body per bar.
     fn function_value(&mut self, params: &[pine_ast::FunctionParam], body: &[Stmt]) -> Value<O> {
+        let module = self.declaring.as_ref().map(Rc::downgrade);
         let build = || Value::Function {
             params: params.into(),
             body: body.into(),
+            module,
         };
         if body.is_empty() {
             // An empty body has no address of its own to key on.
@@ -2432,13 +2534,25 @@ impl<O: PineOutput> Interpreter<O> {
         }
     }
 
-    /// Get the type name for an object value
-    fn get_object_type_name(&self, value: &Value<O>) -> Result<String, RuntimeError> {
-        match value {
-            Value::Object { type_name, .. } => Ok(type_name.clone()),
-            _ => Err(RuntimeError::TypeError(
-                "Cannot determine type of non-object value".to_string(),
-            )),
+    /// The user method `name` for a receiver: a user type's object, or a value
+    /// or collection of the type its first parameter declares.
+    fn method_for(&self, name: &str, receiver: &Value<O>) -> Option<&MethodDef<O>> {
+        let methods = self.methods.get(name)?;
+        let of = |matches: &dyn Fn(&str) -> bool| methods.iter().find(|m| matches(&m.type_name));
+        match receiver {
+            Value::Object { type_name, .. } => of(&|t| t == type_name),
+            // A whole number fits a float parameter when no method takes an int.
+            Value::Int(_) => of(&|t| t == "int").or_else(|| of(&|t| t == "float")),
+            Value::Number(_) => of(&|t| t == "float"),
+            Value::String(_) => of(&|t| t == "string"),
+            Value::Bool(_) => of(&|t| t == "bool"),
+            Value::Color(_) => of(&|t| t == "color"),
+            // An array does not say what it holds: the first array method.
+            Value::Array(_) => of(&|t| t.starts_with("array<") || t.ends_with("[]")),
+            Value::Matrix { .. } => of(&|t| t.starts_with("matrix<")),
+            Value::Map { .. } => of(&|t| t.starts_with("map<")),
+            Value::Series(series) => self.method_for(name, &series.current),
+            _ => None,
         }
     }
 

@@ -1,0 +1,7 @@
+//@version=5
+indicator("import/library_cycle")
+import ring_a as a
+log.info(str.tostring(a.one()))
+
+// Expected error:
+// imports itself

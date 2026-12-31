@@ -1,0 +1,8 @@
+//@version=5
+indicator("import/without_alias")
+// Without `as`, a library goes by its own name.
+import mylib
+log.info(str.tostring(mylib.add(1, 2)))
+
+// Expected output:
+// 3

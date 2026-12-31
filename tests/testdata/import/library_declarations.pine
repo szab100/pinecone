@@ -1,0 +1,24 @@
+//@version=5
+indicator("import/library_declarations")
+// A library's functions read its helpers, constants, types and imports, and a
+// script's names of the same spelling do not reach into it.
+import closure as c
+
+OFFSET = 1000
+double(float x) => x * 0
+
+log.info(str.tostring(c.viaHelper(1)))
+log.info(str.tostring(c.viaType()))
+log.info(str.tostring(c.viaImport(2)))
+log.info(str.tostring(c.withDefault(1)))
+x = 5.0
+log.info(str.tostring(x.shifted()))
+log.info(str.tostring(OFFSET + double(1.0)))
+
+// Expected output:
+// 14
+// 19
+// 210
+// 11
+// 20
+// 1000
