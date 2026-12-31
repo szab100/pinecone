@@ -1320,13 +1320,8 @@ impl<O: PineOutput> Interpreter<O> {
                     }
                     matched.or(else_branch.as_ref())
                 };
-                let mut value = Value::Na;
-                for stmt in branch.map(Vec::as_slice).unwrap_or_default() {
-                    if let Some(v) = self.execute_stmt(stmt)? {
-                        value = v;
-                    }
-                }
-                Ok(Some(value))
+                let body = branch.map(Vec::as_slice).unwrap_or_default();
+                Ok(Some(self.run_body(body)?))
             }
 
             Stmt::For {
@@ -2401,17 +2396,40 @@ impl<O: PineOutput> Interpreter<O> {
         result
     }
 
-    /// Execute a body's statements; an explicit return, else the last
-    /// expression, is the value.
+    /// Execute a block's statements; the last one gives its value: an expression
+    /// its own, a declaration or an assignment what the variable then holds.
     fn run_body(&mut self, body: &[Stmt]) -> Result<Value<O>, RuntimeError> {
-        let mut result: Value<O> = Value::Na;
-        for stmt in body {
-            // Each statement runs once; expression and `if` statements give their value.
-            if let Some(value) = self.execute_stmt(stmt)? {
-                result = value;
-            }
+        let Some((last, before)) = body.split_last() else {
+            return Ok(Value::Na);
+        };
+        for stmt in before {
+            self.execute_stmt(stmt)?;
         }
-        Ok(result)
+        let value = self.execute_stmt(last)?;
+        Ok(value
+            .or_else(|| self.assigned_value(last))
+            .unwrap_or(Value::Na))
+    }
+
+    /// What the variable a statement just declared or assigned holds; for a
+    /// loop, the one its body ends with.
+    fn assigned_value(&self, stmt: &Stmt) -> Option<Value<O>> {
+        let held = |name: &str| self.var(name).map(|var| var.value.clone());
+        match stmt {
+            Stmt::VarDecl { name, .. } => held(name),
+            Stmt::Assignment {
+                target: Expr::Variable { name, .. },
+                ..
+            } => held(name),
+            Stmt::TupleAssignment { names, .. } => {
+                let values = names.iter().map(|n| held(n).unwrap_or(Value::Na));
+                Some(Value::Array(Rc::new(RefCell::new(values.collect()))))
+            }
+            Stmt::For { body, .. } | Stmt::ForIn { body, .. } | Stmt::While { body, .. } => {
+                body.last().and_then(|stmt| self.assigned_value(stmt))
+            }
+            _ => None,
+        }
     }
 
     /// Get the type name for an object value

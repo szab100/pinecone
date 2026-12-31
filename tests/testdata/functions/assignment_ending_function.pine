@@ -1,0 +1,39 @@
+//@version=5
+indicator("functions/assignment_ending_function")
+// The last statement gives a function its value, also when it declares or assigns a variable.
+
+// Bars: 1
+
+declared(x) =>
+    a = x + 1
+assigned(x) =>
+    a = 0.0
+    // This value is not the function's: more follows.
+    if x > 0
+        a := 100.0
+    a := a + x
+kept(x) =>
+    var a = 5.0
+summed(int n) =>
+    s = 0
+    for i = 1 to n
+        s := s + i
+branch(x) =>
+    if x > 0
+        a = x * 2
+log.info(str.tostring(declared(1)))
+log.info(str.tostring(assigned(2)))
+log.info(str.tostring(kept(2)))
+log.info(str.tostring(summed(4)))
+log.info(str.tostring(branch(4)))
+log.info(str.tostring(color.new(close < 0 ? color.red : na, 50)))
+log.info(str.tostring(color.t(close < 0 ? color.red : na)))
+
+// Expected output:
+// 2
+// 102
+// 5
+// 10
+// 8
+// NaN
+// NaN
