@@ -617,8 +617,8 @@ impl RiskMaxIntradayFilledOrders {
 ///
 /// Attaches a stop-loss / take-profit bracket to a position. Take-profit is a
 /// `limit` price or a `profit` distance in ticks; stop-loss a `stop` price or a
-/// `loss` in ticks. The broker fills whichever the bar reaches first (the stop
-/// when both do) and cancels the other. Trailing stops are not yet modelled.
+/// `loss` in ticks. The broker fills whichever the bar's assumed path reaches
+/// first and cancels the other.
 #[derive(BuiltinFunction)]
 #[builtin(name = "strategy.exit")]
 struct StrategyExit {
