@@ -1,5 +1,10 @@
 //! The accounting half of the simulator: order book, position, trades, equity.
 //!
+//! A bar does not say what happened first inside it, so a path is assumed, as
+//! TradingView does: from the open to the nearer of high and low, then to the
+//! other, then to the close. Resting orders fill in the order that path reaches
+//! them, and an exit only sees the part after its entry filled.
+//!
 //! Venue-independent — the only pluggable part is the [`FillModel`]. Trades are
 //! paired first-in-first-out: closing reduces the oldest open lots first, which
 //! is what `strategy.closedtrades` reports. An order that names an entry is
@@ -15,12 +20,62 @@ use chrono_tz::Tz;
 use pine_core::{Bar, Timeframe};
 use std::collections::HashMap;
 
+/// The prices a bar is assumed to pass through. A point on the way is given as
+/// `0.0..=3.0`: the leg it is on plus how far along that leg.
+fn path(bar: &Bar) -> [f64; 4] {
+    if bar.high - bar.open < bar.open - bar.low {
+        [bar.open, bar.high, bar.low, bar.close]
+    } else {
+        [bar.open, bar.low, bar.high, bar.close]
+    }
+}
+
+fn price_at(path: &[f64; 4], at: f64) -> f64 {
+    let leg = (at.floor() as usize).min(2);
+    path[leg] + (path[leg + 1] - path[leg]) * (at - leg as f64)
+}
+
+/// When the path first reaches `level`, rising to it (`up`) or falling.
+fn reaches(path: &[f64; 4], level: f64, up: bool) -> Option<f64> {
+    let past = |price: f64| if up { price >= level } else { price <= level };
+    if past(path[0]) {
+        return Some(0.0);
+    }
+    (0..3)
+        .find(|&i| past(path[i + 1]))
+        .map(|i| i as f64 + (level - path[i]) / (path[i + 1] - path[i]))
+}
+
+/// When along `bar`'s path `order` would fill; last if it would not.
+fn reach_of(order: &Order, bar: &Bar) -> f64 {
+    let buys = order.direction == Direction::Long;
+    let reached = match order.kind {
+        OrderKind::Market => Some(0.0),
+        OrderKind::Limit(level) => reaches(&path(bar), level, !buys),
+        OrderKind::Stop(level) | OrderKind::StopLimit { stop: level, .. } => {
+            reaches(&path(bar), level, buys)
+        }
+    };
+    reached.unwrap_or(f64::INFINITY)
+}
+
+/// What a bar did to one exit: where it filled, and its trailing stop's state.
+struct Walk {
+    /// The point on the path and the fill price.
+    hit: Option<(f64, f64)>,
+    activated: bool,
+    peak: Option<f64>,
+}
+
 /// What one entry id still has open. The same as its lots under `"ANY"`; under
 /// FIFO the lots closed for it may be another entry's.
 struct Claim {
     id: String,
     size: f64,
     price: f64,
+    /// The bar it filled on, and where on that bar's path.
+    bar: u64,
+    at: f64,
 }
 
 pub struct BarBroker<F: FillModel> {
@@ -47,6 +102,8 @@ pub struct BarBroker<F: FillModel> {
     /// Where the trading day starts at midnight.
     timezone: Tz,
     claims: Vec<Claim>,
+    /// Where on the bar's path the order now filling was reached.
+    filling_at: f64,
     /// The chart timeframe the strategy runs on, for annualising its metrics.
     timeframe: Timeframe,
     /// Starting capital, kept so `strategy.netprofit` can be derived from the
@@ -119,6 +176,7 @@ impl<F: FillModel> BarBroker<F> {
             close_any: false,
             timezone: Tz::UTC,
             claims: Vec::new(),
+            filling_at: 0.0,
             timeframe: Timeframe::default(),
             initial: initial_capital,
             cash: initial_capital,
@@ -326,6 +384,8 @@ impl<F: FillModel> BarBroker<F> {
                 id: id.to_string(),
                 size: signed_qty,
                 price,
+                bar: self.bar_index,
+                at: self.filling_at,
             });
             self.open.push(Trade {
                 entry_id: id.to_string(),
@@ -406,103 +466,148 @@ impl<F: FillModel> BarBroker<F> {
         grows && after.abs() * price * self.point * ratio > self.equity(price) * (1.0 + 1e-9)
     }
 
-    /// Evaluate every exit bracket against `bar`: for a matched position, fill
-    /// the stop-loss, trailing stop or take-profit if the bar reaches it (a stop
-    /// wins when several do, the conservative assumption), then retire it.
+    /// Fill the exit brackets this bar reaches, the one it reaches first first.
     fn evaluate_exits(&mut self, bar: &Bar) {
-        let ids: Vec<String> = self.exits.iter().map(|e| e.id.clone()).collect();
-        for id in ids {
-            let Some(exit) = self.exits.iter().find(|e| e.id == id).cloned() else {
-                continue;
+        loop {
+            let first = self
+                .exits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, exit)| {
+                    let (at, price) = self.walk_exit(exit, bar)?.hit?;
+                    Some((i, at, price))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((index, _, price)) = first else {
+                break;
             };
+            let exit = self.exits.remove(index);
             let target = exit.from_entry.as_deref();
             let pos = self.matched_size(target);
-            if pos == 0.0 {
-                continue; // Nothing to protect yet (the entry has not filled).
-            }
-            let dir = pos.signum();
-            let entry_avg = self.matched_avg(target);
-            let mintick = self.mintick;
-            let exit_dir = if dir > 0.0 {
-                Direction::Short
-            } else {
-                Direction::Long
+            let requested = match (exit.qty, exit.qty_percent) {
+                (Some(q), _) => pos.abs().min(q.abs()),
+                (None, Some(pct)) => pos.abs() * (pct / 100.0),
+                (None, None) => pos.abs(),
             };
-
-            // Take-profit and stop-loss prices, from an explicit level or a tick
-            // distance either side of the entry.
-            let tp = exit
-                .limit
-                .or_else(|| exit.profit_ticks.map(|t| entry_avg + dir * t * mintick));
-            let sl = exit
-                .stop
-                .or_else(|| exit.loss_ticks.map(|t| entry_avg - dir * t * mintick));
-
-            // Arm and advance the trailing stop with this bar: the reference
-            // trails "each time the trade's profit reaches a new high", so it
-            // follows the peak within the bar and can fill the same one.
-            let trail_stop = self.advance_trail(&id, dir, entry_avg, bar);
-
-            // A stop wins over the take-profit when a bar reaches both. The
-            // trailing stop fills at its level — price set the peak this bar,
-            // then retraced to the stop.
-            let hit = sl
-                .and_then(|p| self.leg_fill(OrderKind::Stop(p), exit_dir, bar))
-                .or_else(|| {
-                    trail_stop
-                        .filter(|&ts| {
-                            if dir > 0.0 {
-                                bar.low <= ts
-                            } else {
-                                bar.high >= ts
-                            }
-                        })
-                        .map(|ts| self.fills.slip(exit_dir, ts))
-                })
-                .or_else(|| tp.and_then(|p| self.leg_fill(OrderKind::Limit(p), exit_dir, bar)));
-
-            if let Some(price) = hit {
-                let requested = match (exit.qty, exit.qty_percent) {
-                    (Some(q), _) => pos.abs().min(q.abs()),
-                    (None, Some(pct)) => pos.abs() * (pct / 100.0),
-                    (None, None) => pos.abs(),
-                };
-                self.apply_fill(-dir * requested, price, &exit.id, target);
-                self.exits.retain(|e| e.id != id);
+            self.apply_fill(-pos.signum() * requested, price, &exit.id, target);
+        }
+        // Carry the trailing stops of what stays on to the next bar.
+        let states: Vec<_> = self
+            .exits
+            .iter()
+            .map(|exit| self.walk_exit(exit, bar))
+            .collect();
+        for (exit, walk) in self.exits.iter_mut().zip(states) {
+            if let Some(walk) = walk {
+                exit.activated = walk.activated;
+                exit.peak = walk.peak;
             }
         }
     }
 
-    /// Arm a trailing exit and advance its peak from `bar`, returning the stop
-    /// price if it is active — `trail_offset` ticks behind the best price seen.
-    fn advance_trail(&mut self, id: &str, dir: f64, entry_avg: f64, bar: &Bar) -> Option<f64> {
-        let mintick = self.mintick;
-        let exit = self.exits.iter_mut().find(|e| e.id == id)?;
-        let offset = exit.trail_offset?;
-        let bar_best = if dir > 0.0 { bar.high } else { bar.low };
-
-        if !exit.activated {
-            let level = exit
-                .trail_price
-                .or_else(|| exit.trail_points.map(|pts| entry_avg + dir * pts * mintick));
-            if let Some(level) = level {
-                exit.activated = if dir > 0.0 {
-                    bar.high >= level
-                } else {
-                    bar.low <= level
-                };
-            }
-        }
-        if !exit.activated {
+    /// Follow `bar`'s path for one exit, from where its entry filled. `None`
+    /// while it has no position to protect.
+    ///
+    /// The stop-loss and the trailing stop fill on the way against the
+    /// position, the take-profit on the way for it. The trailing stop is armed
+    /// once price moves `trail_points` past the entry or touches `trail_price`,
+    /// and stays `trail_offset` ticks behind the best price since.
+    fn walk_exit(&self, exit: &Exit, bar: &Bar) -> Option<Walk> {
+        let target = exit.from_entry.as_deref();
+        let pos = self.matched_size(target);
+        if pos == 0.0 {
             return None;
         }
+        let dir = pos.signum();
+        let entry = self.matched_avg(target);
+        let mintick = self.mintick;
+        let exit_dir = if dir > 0.0 {
+            Direction::Short
+        } else {
+            Direction::Long
+        };
+        let target_price = exit
+            .limit
+            .or_else(|| exit.profit_ticks.map(|t| entry + dir * t * mintick));
+        let stop_price = exit
+            .stop
+            .or_else(|| exit.loss_ticks.map(|t| entry - dir * t * mintick));
+        let trail_from = exit
+            .trail_price
+            .or_else(|| exit.trail_points.map(|t| entry + dir * t * mintick));
 
-        exit.peak = Some(match exit.peak {
-            Some(pk) if dir > 0.0 => pk.max(bar_best),
-            Some(pk) => pk.min(bar_best),
-            None => bar_best,
+        let since = self
+            .claims
+            .iter()
+            .filter(|c| c.bar == self.bar_index && target.is_none_or(|id| c.id == id))
+            .fold(0.0, |at, c| c.at.max(at));
+        let path = path(bar);
+        let start = price_at(&path, since);
+
+        let mut walk = Walk {
+            hit: None,
+            activated: exit.activated,
+            peak: exit.peak,
+        };
+        // The starting point first, which a gap may have carried past a level,
+        // then each leg still ahead.
+        let legs = (0..3).filter_map(|i| {
+            let (begin, end) = (since.max(i as f64), (i + 1) as f64);
+            (end > begin).then(|| (begin, price_at(&path, begin), end, path[i + 1]))
         });
-        exit.peak.map(|pk| pk - dir * offset * mintick)
+        for (begin, from, end, to) in std::iter::once((since, start, since, start)).chain(legs) {
+            let point = begin == end;
+            let leg = Bar {
+                open: from,
+                high: from.max(to),
+                low: from.min(to),
+                close: to,
+                ..bar.clone()
+            };
+            let at = |level: f64| {
+                if from == to {
+                    begin
+                } else {
+                    begin + ((level - from) / (to - from)).clamp(0.0, 1.0) * (end - begin)
+                }
+            };
+
+            if point || (to - from) * dir < 0.0 {
+                let trail = match (walk.activated, walk.peak, exit.trail_offset) {
+                    (true, Some(peak), Some(offset)) => Some(peak - dir * offset * mintick),
+                    _ => None,
+                };
+                // Of two stops, the one price comes to first.
+                let stop = match (stop_price, trail) {
+                    (Some(a), Some(b)) => Some(if dir > 0.0 { a.max(b) } else { a.min(b) }),
+                    (a, b) => a.or(b),
+                };
+                walk.hit = stop.and_then(|level| {
+                    let price = self.leg_fill(OrderKind::Stop(level), exit_dir, &leg)?;
+                    Some((at(level), price))
+                });
+            }
+            if walk.hit.is_none() && (point || (to - from) * dir > 0.0) {
+                walk.hit = target_price.and_then(|level| {
+                    let price = self.leg_fill(OrderKind::Limit(level), exit_dir, &leg)?;
+                    Some((at(level), price))
+                });
+            }
+            if walk.hit.is_some() {
+                break;
+            }
+
+            if exit.trail_offset.is_some() {
+                walk.activated |= trail_from.is_some_and(|level| (to - level) * dir >= 0.0);
+                if walk.activated {
+                    walk.peak = Some(match walk.peak {
+                        Some(peak) if (peak - to) * dir > 0.0 => peak,
+                        _ => to,
+                    });
+                }
+            }
+        }
+        Some(walk)
     }
 
     /// The fill price of one exit leg against `bar`, or `None` if unreached.
@@ -753,8 +858,15 @@ impl<F: FillModel> BarBroker<F> {
     /// Fill the pending orders `takes` accepts, in submission order; a filled
     /// order leaves the book.
     fn fill_pending(&mut self, bar: &Bar, takes: impl Fn(&Order) -> bool) {
-        let ids: Vec<String> = self.order.clone();
-        for id in ids {
+        // In the order the bar's path reaches them; those at the same point
+        // keep the order they were submitted in.
+        let mut ids: Vec<(f64, String)> = self
+            .order
+            .iter()
+            .filter_map(|id| Some((reach_of(self.pending.get(id)?, bar), id.clone())))
+            .collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (reached, id) in ids {
             let Some(order) = self.pending.get(&id).cloned() else {
                 continue;
             };
@@ -799,7 +911,9 @@ impl<F: FillModel> BarBroker<F> {
             if let Some(price) = self.fills.fill(&order, bar) {
                 let qty = self.clamp_to_max_position(&order, self.resolve_qty(&order, price));
                 if qty != 0.0 && (order.reduce_only || !self.unaffordable(&order, qty, price)) {
+                    self.filling_at = if reached.is_finite() { reached } else { 0.0 };
                     self.apply_fill(qty, price, &order.id, order.close_target.as_deref());
+                    self.filling_at = 0.0;
                     self.apply_oca(&order, qty);
                     self.filled_today += 1;
                 }
@@ -1343,10 +1457,10 @@ mod tests {
         b.advance(&bar(0, 100.0, 101.0, 99.0, 100.0));
         assert_eq!(b.position().size, 1.0);
 
-        // Same bar arms and fills: price rallies to 105 (peak, so the stop is at
-        // 104), then the low 101 retraces through it — the stop fills at its own
-        // level, 104, not the earlier open, for a profit of 4.
-        b.advance(&bar(1, 102.0, 105.0, 101.0, 104.0));
+        // Same bar arms and fills: from the open price rallies to 105 (peak, so
+        // the stop is at 104), then retraces to 101 — the stop fills at its own
+        // level, for a profit of 4.
+        b.advance(&bar(1, 104.0, 105.0, 101.0, 104.0));
         assert!(b.position().is_flat());
         assert_eq!(b.closed_trades().len(), 1);
         assert_eq!(b.equity(104.0), 10_004.0);
@@ -1592,5 +1706,110 @@ mod tests {
             b.advance(&bar_at(1, night, 100.0, 100.0, 100.0, 100.0));
             assert_eq!(b.position().size, filled, "{zone}");
         }
+    }
+
+    /// A long from 100 with a stop at 95 and a target at 105.
+    fn bracketed() -> BarBroker<PineFills> {
+        let mut b = broker();
+        b.submit(Order::market("L", Direction::Long, Some(1.0)));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        b.submit_exit(Exit {
+            stop: Some(95.0),
+            limit: Some(105.0),
+            ..Exit::resting("X", Some("L".into()), None, None)
+        });
+        b
+    }
+
+    #[test]
+    fn the_side_nearer_the_open_is_reached_first() {
+        for (open, filled_at) in [(102.0, 105.0), (98.0, 95.0)] {
+            let mut b = bracketed();
+            b.advance(&bar(1, open, 106.0, 94.0, 100.0));
+            assert_eq!(b.closed_trades()[0].exit_price, Some(filled_at), "{open}");
+        }
+    }
+
+    #[test]
+    fn a_short_takes_its_target_when_the_low_comes_first() {
+        let mut b = broker();
+        b.submit(Order::market("S", Direction::Short, Some(1.0)));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        b.submit_exit(Exit {
+            stop: Some(105.0),
+            limit: Some(95.0),
+            ..Exit::resting("X", Some("S".into()), None, None)
+        });
+        b.advance(&bar(1, 98.0, 106.0, 94.0, 100.0));
+        assert_eq!(b.closed_trades()[0].exit_price, Some(95.0));
+    }
+
+    #[test]
+    fn an_exit_sees_only_what_follows_its_entry() {
+        let mut b = broker();
+        b.submit(Order {
+            kind: OrderKind::Stop(103.0),
+            ..Order::market("L", Direction::Long, Some(1.0))
+        });
+        b.submit_exit(Exit {
+            stop: Some(97.0),
+            ..Exit::resting("X", Some("L".into()), None, None)
+        });
+        // Down to 96 first, then up through the entry: the stop-loss level was
+        // passed before there was anything to protect.
+        b.advance(&bar(0, 99.0, 106.0, 96.0, 104.0));
+        assert_eq!(b.position().size, 1.0);
+
+        // High first: in at 103, then the fall to 96 takes the stop-loss.
+        let mut b = broker();
+        b.submit(Order {
+            kind: OrderKind::Stop(103.0),
+            ..Order::market("L", Direction::Long, Some(1.0))
+        });
+        b.submit_exit(Exit {
+            stop: Some(97.0),
+            ..Exit::resting("X", Some("L".into()), None, None)
+        });
+        b.advance(&bar(0, 102.0, 104.0, 96.0, 100.0));
+        assert_eq!(b.closed_trades()[0].exit_price, Some(97.0));
+    }
+
+    #[test]
+    fn of_two_resting_orders_the_one_reached_first_fills_first() {
+        for (open, filled_at) in [(101.0, 105.0), (99.0, 95.0)] {
+            let mut b = broker();
+            // Submitted buy first, whichever way the bar goes.
+            for (id, kind) in [
+                ("up", OrderKind::Stop(105.0)),
+                ("down", OrderKind::Limit(95.0)),
+            ] {
+                b.submit(Order {
+                    kind,
+                    oca_name: Some("G".into()),
+                    oca_type: OcaType::Cancel,
+                    ..Order::market(id, Direction::Long, Some(1.0))
+                });
+            }
+            b.advance(&bar(0, open, 106.0, 94.0, 100.0));
+            assert_eq!(b.position().avg_price, filled_at, "{open}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_stop_armed_after_the_low_waits_for_a_retrace() {
+        let mut b = broker().with_mintick(1.0);
+        b.submit(Order::market("L", Direction::Long, Some(1.0)));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        b.submit_exit(Exit {
+            trail_points: Some(4.0),
+            trail_offset: Some(5.0),
+            ..Exit::resting("X", Some("L".into()), None, None)
+        });
+        // Low first, so the low 99 cannot take the stop the later high 110 set.
+        b.advance(&bar(1, 100.0, 110.0, 99.0, 108.0));
+        assert_eq!(b.position().size, 1.0);
+        // It carries over at 105, and a gap below fills at the open.
+        b.advance(&bar(2, 103.0, 104.0, 102.0, 103.0));
+        assert_eq!(b.closed_trades()[0].exit_price, Some(103.0));
     }
 }
