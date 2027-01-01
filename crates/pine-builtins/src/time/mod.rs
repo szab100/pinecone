@@ -1,8 +1,8 @@
 use crate::timeframe::exchange_timezone;
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{DateTime, Datelike, Days, FixedOffset, Months, NaiveDate, NaiveDateTime, Timelike};
 use chrono_tz::Tz;
 use pine_builtin_macro::BuiltinFunction;
-use pine_core::PineOutput;
+use pine_core::{PineOutput, PineVersion, Timeframe, TimeframeUnit};
 use pine_interpreter::{
     Builtin, BuiltinFn, BuiltinSignature, EvaluatedArg, Interpreter, RuntimeError, Value,
 };
@@ -255,15 +255,165 @@ macro_rules! dual {
     };
 }
 
-/// `time(timeframe, session, timezone)` — the bar's time. Timeframe/session
-/// resolution is not modelled, so it returns the current bar's time regardless.
-fn time_fn<O: PineOutput>() -> BuiltinFn<O> {
-    Rc::new(|ctx: &mut Interpreter<O>, _call_args| {
-        Ok(ctx
-            .current_time
-            .map(|ms| Value::Number(ms as f64))
-            .unwrap_or(Value::Na))
-    })
+/// A `"0930-1600"` session: times of day, comma separated, each optionally with
+/// the days it runs on (`:23456`, 1 = Sunday).
+struct Session(Vec<(u32, u32, String)>);
+
+impl Session {
+    /// `days` are those of a part that names none, and none after it does.
+    fn parse(spec: &str, days: &str) -> Option<Self> {
+        let minute = |text: &str| {
+            let (hours, minutes) = text.split_at_checked(2)?;
+            let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+            (hours <= 24 && minutes < 60).then_some(hours * 60 + minutes)
+        };
+        if spec == "24x7" {
+            return Some(Self(vec![(0, 0, "1234567".into())]));
+        }
+        let mut days = days.to_string();
+        let mut parts = Vec::new();
+        for part in spec.split(',').rev() {
+            let times = match part.split_once(':') {
+                Some((times, own)) => {
+                    days = own.to_string();
+                    times
+                }
+                None => part,
+            };
+            let (start, end) = times.split_once('-')?;
+            parts.push((minute(start)?, minute(end)?, days.clone()));
+        }
+        Some(Self(parts))
+    }
+
+    /// Whether a bar opening at `minute` of `weekday` is in the session. One
+    /// that runs over midnight belongs to the day it ends on.
+    fn contains(&self, minute: u32, weekday: u32) -> bool {
+        self.0.iter().any(|(start, end, days)| {
+            let on = |day: u32| days.contains(&day.to_string());
+            if start < end {
+                (*start..*end).contains(&minute) && on(weekday)
+            } else if *start == 0 && *end == 0 {
+                on(weekday)
+            } else if minute >= *start {
+                on(weekday % 7 + 1)
+            } else {
+                minute < *end && on(weekday)
+            }
+        })
+    }
+
+    /// Whether any of its days is `weekday`, which is all a daily bar can say.
+    fn runs_on(&self, weekday: u32) -> bool {
+        let day = weekday.to_string();
+        self.0.iter().any(|(_, _, days)| days.contains(&day))
+    }
+}
+
+/// The first instant of the `tf` period holding `ms`, and of the next one, on
+/// the calendar of `tz`. Intraday periods count from the Unix epoch, as
+/// `timeframe.change` does. Multiples of days and weeks count as one.
+fn period_bounds(ms: i64, tz: &str, tf: &Timeframe) -> Option<(i64, i64)> {
+    let months = match tf.unit {
+        TimeframeUnit::Ticks => return None,
+        TimeframeUnit::Seconds | TimeframeUnit::Minutes => {
+            let length = tf.to_millis()?;
+            let start = ms.div_euclid(length) * length;
+            return Some((start, start + length));
+        }
+        TimeframeUnit::Monthly => Some(tf.multiplier.max(1)),
+        _ => None,
+    };
+    let date = datetime_at(ms as f64, tz)?.date_naive();
+    let (start, next) = match (tf.unit, months) {
+        (_, Some(months)) => {
+            let first = date.month0() / months * months;
+            let start = NaiveDate::from_ymd_opt(date.year(), first + 1, 1)?;
+            (start, start.checked_add_months(Months::new(months))?)
+        }
+        (TimeframeUnit::Weekly, _) => {
+            let since = u64::from(date.weekday().num_days_from_monday());
+            let start = date.checked_sub_days(Days::new(since))?;
+            (start, start.checked_add_days(Days::new(7))?)
+        }
+        _ => (date, date.checked_add_days(Days::new(1))?),
+    };
+    let instant = |day: NaiveDate| {
+        let local = day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis();
+        Some(from_local(local, tz))
+    };
+    Some((instant(start)?, instant(next)?))
+}
+
+fn daily_or_longer(tf: &Timeframe) -> bool {
+    !matches!(
+        tf.unit,
+        TimeframeUnit::Ticks | TimeframeUnit::Seconds | TimeframeUnit::Minutes
+    )
+}
+
+/// `time(timeframe, session, timezone)` and `time_close` of the same: the open
+/// (or close) of the `timeframe` period the bar is in, `na` if the bar opens
+/// outside `session`. The `bars_back` forms are not modelled.
+fn time_of<O: PineOutput>(ctx: &Interpreter<O>, args: &[EvaluatedArg<O>], close: bool) -> Value<O> {
+    let arg = |index: usize, name: &str| {
+        let found = args.iter().find_map(|a| match a {
+            EvaluatedArg::Named { name: n, value } if n == name => Some(value),
+            _ => None,
+        });
+        let positional = args.get(index).and_then(|a| match a {
+            EvaluatedArg::Positional(value) => Some(value),
+            _ => None,
+        });
+        match found.or(positional) {
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(Value::Series(series)) => match series.current.as_ref() {
+                Value::String(text) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let Some(now) = ctx.current_time else {
+        return Value::Na;
+    };
+    let zone = arg(2, "timezone")
+        .filter(|z| !z.is_empty())
+        .unwrap_or_else(|| exchange_timezone(ctx));
+
+    if let Some(spec) = arg(1, "session").filter(|s| !s.is_empty()) {
+        let days = if ctx.version >= PineVersion::V5 {
+            "1234567"
+        } else {
+            "23456"
+        };
+        let (Some(session), Some(at)) =
+            (Session::parse(&spec, days), datetime_at(now as f64, &zone))
+        else {
+            return Value::Na;
+        };
+        let weekday = at.weekday().num_days_from_sunday() + 1;
+        let inside = if daily_or_longer(&ctx.timeframe) {
+            session.runs_on(weekday)
+        } else {
+            session.contains(at.hour() * 60 + at.minute(), weekday)
+        };
+        if !inside {
+            return Value::Na;
+        }
+    }
+
+    let other = arg(0, "timeframe")
+        .and_then(|text| text.parse::<Timeframe>().ok())
+        .filter(|tf| *tf != ctx.timeframe);
+    match other {
+        None if close => close_time(ctx),
+        None => Value::Number(now as f64),
+        Some(tf) => match period_bounds(now, &zone, &tf) {
+            Some((start, next)) => Value::Number(if close { next } else { start } as f64),
+            None => Value::Na,
+        },
+    }
 }
 
 /// The `time` name: a value (the bar's opening UNIX ms) and a function
@@ -272,7 +422,9 @@ pub fn register_time<O: PineOutput>() -> Value<O> {
     Value::Object {
         type_name: "time".to_string(),
         fields: Rc::new(RefCell::new(HashMap::new())),
-        call: Some(Builtin::untyped(time_fn::<O>())),
+        call: Some(Builtin::untyped(Rc::new(
+            |ctx: &mut Interpreter<O>, args| Ok(time_of(ctx, &args.args, false)),
+        ))),
         value: Some(Rc::new(|ctx: &mut Interpreter<O>| {
             Ok(ctx
                 .current_time
@@ -297,7 +449,7 @@ pub fn register_time_close<O: PineOutput>() -> Value<O> {
         type_name: "time_close".to_string(),
         fields: Rc::new(RefCell::new(HashMap::new())),
         call: Some(Builtin::untyped(Rc::new(
-            |ctx: &mut Interpreter<O>, _args| Ok(close_time(ctx)),
+            |ctx: &mut Interpreter<O>, args| Ok(time_of(ctx, &args.args, true)),
         ))),
         value: Some(Rc::new(|ctx: &mut Interpreter<O>| Ok(close_time(ctx)))),
     }
