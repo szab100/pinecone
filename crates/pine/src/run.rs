@@ -258,4 +258,56 @@ if bar_index == 1
             .expect("run");
         assert_eq!(RunResult::collect(&run.outputs).logs[0].message, "9 14");
     }
+
+    /// The `log.info` lines of a script over half-hour bars in New York, from
+    /// Tuesday 2026-01-06 08:30 there.
+    fn half_hours(body: &str, bars: usize) -> Vec<String> {
+        use crate::core::DefaultPineOutput;
+        use crate::ScriptBuilder;
+
+        let mut data = crate::data::synthetic(bars);
+        data.syminfo.timezone = "America/New_York".into();
+        for (i, bar) in data.bars.iter_mut().enumerate() {
+            bar.time = 1_767_706_200_000 + i as i64 * 1_800_000;
+        }
+        let source = format!("//@version=6\nindicator(\"t\")\n{body}\n");
+        let run = ScriptBuilder::<DefaultPineOutput>::with_code(&source)
+            .with_data(data)
+            .with_timeframe("30".parse().unwrap())
+            .compile()
+            .expect("compile")
+            .run()
+            .expect("run");
+        RunResult::collect(&run.outputs)
+            .logs
+            .into_iter()
+            .map(|log| log.message)
+            .collect()
+    }
+
+    #[test]
+    fn time_is_na_outside_the_session() {
+        let body = "if not na(time(timeframe.period, \"0930-1030\"))\n    log.info(str.tostring(hour * 100 + minute))";
+        assert_eq!(half_hours(body, 8), ["930", "1000"]);
+        // Tuesday is day 3.
+        for (days, count) in [(":3", 2), (":246", 0)] {
+            let body =
+                format!("if not na(time(\"30\", \"0930-1030{days}\"))\n    log.info(\"in\")");
+            assert_eq!(half_hours(&body, 8).len(), count, "{days}");
+        }
+        // Read in another zone, and over midnight.
+        let body = "if not na(time(\"30\", session = \"1400-1500\", timezone = \"UTC\"))\n    log.info(str.tostring(hour * 100 + minute))";
+        assert_eq!(half_hours(body, 8), ["900", "930"]);
+        let body = "if not na(time_close(\"30\", \"2300-0900\"))\n    log.info(str.tostring(hour * 100 + minute))";
+        assert_eq!(half_hours(body, 8), ["830"]);
+    }
+
+    #[test]
+    fn time_of_a_longer_timeframe_changes_once_a_period() {
+        // 08:30 Tuesday to 08:30 Thursday.
+        let body = "if ta.change(time(\"D\")) != 0\n    log.info(str.tostring(dayofmonth) + \" \" + str.tostring(hour))";
+        assert_eq!(half_hours(body, 97), ["7 0", "8 0"]);
+        let body = "if bar_index == 0\n    log.info(str.tostring(hour(time(\"60\"))) + \" \" + str.tostring(dayofweek(time(\"W\"))) + \" \" + str.tostring(dayofmonth(time(\"M\"))))";
+        assert_eq!(half_hours(body, 1), ["8 2 1"]);
+    }
 }
