@@ -1,3 +1,4 @@
+use crate::timeframe::exchange_timezone;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Timelike};
 use chrono_tz::Tz;
 use pine_builtin_macro::BuiltinFunction;
@@ -59,11 +60,10 @@ fn parse_date_string(s: &str) -> Option<i64> {
 /// `timestamp(...)` — build a UNIX timestamp (ms) from date parts.
 ///
 /// Handles the numeric form `timestamp(year, month, day, hour, minute, second)`,
-/// the timezone form `timestamp(tz, year, month, ...)` (the timezone string is
-/// ignored and the remaining numbers read as `[year, month, day, hour?, minute?,
-/// second?]`), and the single date-string form `timestamp("01 Jan 2019 00:00")`.
+/// in the exchange's timezone, the form `timestamp(tz, year, month, ...)`, and
+/// the single date-string form `timestamp("01 Jan 2019 00:00")`.
 fn timestamp_fn<O: PineOutput>() -> BuiltinFn<O> {
-    Rc::new(|_ctx, call_args| {
+    Rc::new(|ctx: &mut Interpreter<O>, call_args| {
         let values: Vec<&Value<O>> = call_args
             .args
             .iter()
@@ -80,8 +80,11 @@ fn timestamp_fn<O: PineOutput>() -> BuiltinFn<O> {
                 .unwrap_or(Value::Na));
         }
 
-        // Numeric (optionally timezone-prefixed) form: drop any non-numeric
-        // argument (the timezone string) and read the remaining numbers.
+        // Numeric form, with an optional timezone in front of the numbers.
+        let zone = match values.first() {
+            Some(Value::String(zone)) => zone.clone(),
+            _ => exchange_timezone(ctx),
+        };
         let nums: Vec<i64> = values
             .iter()
             .filter_map(|v| v.as_number().ok().map(|n| n as i64))
@@ -92,7 +95,7 @@ fn timestamp_fn<O: PineOutput>() -> BuiltinFn<O> {
         let get = |i: usize| nums.get(i).copied().unwrap_or(0);
         Ok(
             ymd_to_millis(get(0), get(1), get(2), get(3), get(4), get(5))
-                .map(|ms| Value::Number(ms as f64))
+                .map(|local| Value::Number(from_local(local, &zone) as f64))
                 .unwrap_or(Value::Na),
         )
     })
@@ -138,6 +141,15 @@ pub(crate) fn datetime_at(millis: f64, tz: &str) -> Option<DateTime<FixedOffset>
     }
 }
 
+/// The instant at which clocks in `tz` read what a UTC clock reads at `local`.
+fn from_local(local: i64, tz: &str) -> i64 {
+    let offset = |at: i64| {
+        datetime_at(at as f64, tz).map_or(0, |d| i64::from(d.offset().local_minus_utc()) * 1_000)
+    };
+    // Twice, for a guess that falls across a clock change.
+    local - offset(local - offset(local))
+}
+
 // The date-part extractors, shared by the `x(time, timezone)` functions and the
 // bare-value forms so the two can never disagree. `sunday = 1 … saturday = 7`.
 fn year_of(ms: f64, tz: &str) -> Option<i64> {
@@ -166,7 +178,7 @@ fn weekofyear_of(ms: f64, tz: &str) -> Option<i64> {
 }
 
 /// Defines a `name(time, timezone)` date function returning an integer part (or
-/// `na`). The timezone is optional and defaults to UTC.
+/// `na`). The timezone is optional and defaults to the exchange's.
 macro_rules! date_fn {
     ($ident:ident, $name:literal, $extract:ident) => {
         #[derive(BuiltinFunction)]
@@ -180,9 +192,16 @@ macro_rules! date_fn {
         impl $ident {
             fn execute<O: PineOutput>(
                 &self,
-                _ctx: &mut Interpreter<O>,
+                ctx: &mut Interpreter<O>,
             ) -> Result<Value<O>, RuntimeError> {
-                Ok($extract(self.time, &self.timezone)
+                let exchange;
+                let zone = if self.timezone.is_empty() {
+                    exchange = exchange_timezone(ctx);
+                    &exchange
+                } else {
+                    &self.timezone
+                };
+                Ok($extract(self.time, zone)
                     .map(Value::Int)
                     .unwrap_or(Value::Na))
             }
@@ -214,7 +233,7 @@ fn date_dual<O: PineOutput>(
         value: Some(Rc::new(move |ctx: &mut Interpreter<O>| {
             Ok(ctx
                 .current_time
-                .and_then(|ms| extract(ms as f64, ""))
+                .and_then(|ms| extract(ms as f64, &exchange_timezone(ctx)))
                 .map(Value::Int)
                 .unwrap_or(Value::Na))
         })),
@@ -284,7 +303,7 @@ pub fn register_time_close<O: PineOutput>() -> Value<O> {
     }
 }
 
-/// The `time_tradingday` value: the start of the bar's trading day (UTC midnight).
+/// The `time_tradingday` value: UTC midnight of the bar's date on the exchange.
 pub fn register_time_tradingday<O: PineOutput>() -> Value<O> {
     Value::Object {
         type_name: "time_tradingday".to_string(),
@@ -292,9 +311,14 @@ pub fn register_time_tradingday<O: PineOutput>() -> Value<O> {
         call: None,
         value: Some(Rc::new(|ctx: &mut Interpreter<O>| {
             const DAY_MS: i64 = 86_400_000;
+            let zone = exchange_timezone(ctx);
             Ok(ctx
                 .current_time
-                .map(|ms| Value::Number((ms.div_euclid(DAY_MS) * DAY_MS) as f64))
+                .and_then(|ms| datetime_at(ms as f64, &zone))
+                .map(|at| {
+                    let local = at.naive_local().and_utc().timestamp_millis();
+                    Value::Number((local.div_euclid(DAY_MS) * DAY_MS) as f64)
+                })
                 .unwrap_or(Value::Na))
         })),
     }
@@ -342,7 +366,7 @@ pub fn register_dayofweek<O: PineOutput>() -> Value<O> {
         value: Some(Rc::new(|ctx: &mut Interpreter<O>| {
             Ok(ctx
                 .current_time
-                .and_then(|ms| dayofweek_of(ms as f64, ""))
+                .and_then(|ms| dayofweek_of(ms as f64, &exchange_timezone(ctx)))
                 .map(Value::Int)
                 .unwrap_or(Value::Na))
         })),

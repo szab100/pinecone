@@ -238,4 +238,24 @@ if bar_index == 1
             assert_eq!(!trades.is_empty(), filled, "v{version}{declared}");
         }
     }
+
+    #[test]
+    fn dates_are_read_on_the_exchange() {
+        use crate::core::DefaultPineOutput;
+        use crate::ScriptBuilder;
+
+        // 2026-01-06 14:30 UTC is 09:30 in New York.
+        let source = "//@version=6\nindicator(\"t\")\n\
+             t = timestamp(2026, 1, 6, 9, 30)\n\
+             log.info(str.tostring(hour(t)) + \" \" + str.tostring(hour(t, \"UTC\")))\n";
+        let mut data = crate::data::synthetic(1);
+        data.syminfo.timezone = "America/New_York".into();
+        let run = ScriptBuilder::<DefaultPineOutput>::with_code(source)
+            .with_data(data)
+            .compile()
+            .expect("compile")
+            .run()
+            .expect("run");
+        assert_eq!(RunResult::collect(&run.outputs).logs[0].message, "9 14");
+    }
 }

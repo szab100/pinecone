@@ -1,15 +1,15 @@
 //@version=5
 indicator("basics/timestamp")
-// Skip PineTS: timezone assumptions differ; we ignore syminfo.timezone entirely
+// Skip PineTS: timezone assumptions differ
 // timestamp(...) builds a UNIX timestamp (ms) from date parts.
-// 2019-01-01 00:00 UTC = 1546300800000 ms.
+// Without a timezone the parts are the exchange's, here New York: 05:00 UTC.
 log.info(str.tostring(timestamp(2019, 1, 1, 0, 0)))
-// The timezone form ignores the leading tz string and reads the same numbers.
+// A leading timezone says whose the parts are.
 log.info(str.tostring(timestamp("GMT", 2019, 1, 1, 0, 0)))
-// A bare date string is not parsed and yields na.
+// A date string without a timezone is UTC.
 log.info(str.tostring(timestamp("01 Jan 2019 00:00")))
 
 // Expected output:
-// 1546300800000
+// 1546318800000
 // 1546300800000
 // 1546300800000
