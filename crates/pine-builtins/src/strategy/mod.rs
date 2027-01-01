@@ -35,9 +35,9 @@ const DEFAULT_INITIAL_CAPITAL: f64 = 1_000_000.0;
 /// Parameters in the reference's order. Those that shape the simulated broker
 /// are honoured; display and reporting-only ones are accepted and ignored, and
 /// so are `calc_on_every_tick` (no effect on historical bars) and, although they
-/// can change results, `calc_on_order_fills`, `use_bar_magnifier` and
-/// `close_entries_rule` (lots always close by entry id, as with `"ANY"`).
-/// Without `margin_long` / `margin_short` there are no margin calls. Runs every
+/// can change results, `calc_on_order_fills` and `use_bar_magnifier`.
+/// Without `margin_long` / `margin_short` they are 100 from Pine v6, and
+/// before it there are no margin calls. Runs every
 /// bar, but only builds the broker on the first, so state persists across the
 /// backtest.
 #[derive(BuiltinFunction)]
@@ -134,7 +134,6 @@ impl StrategyFn {
             self.calc_on_order_fills,
             self.calc_on_every_tick,
             self.max_bars_back,
-            &self.close_entries_rule,
             self.explicit_plot_zorder,
             self.calc_bars_count,
             self.risk_free_rate,
@@ -155,18 +154,22 @@ impl StrategyFn {
                     // "percent" and anything unrecognised.
                     _ => Commission::Percent(self.commission_value),
                 });
+            let default_margin = (ctx.version >= PineVersion::V6).then_some(100.0);
             let config = BrokerConfig {
                 initial_capital,
                 mintick: syminfo_number(ctx, "mintick"),
                 mincontract: syminfo_number(ctx, "mincontract"),
+                pointvalue: syminfo_number(ctx, "pointvalue"),
+                close_any: self.close_entries_rule.eq_ignore_ascii_case("any"),
+                timezone: syminfo_text(ctx, "timezone"),
                 sizing: self.sizing(),
                 pyramiding: self.pyramiding.unwrap_or(0.0) as usize,
                 commission,
                 slippage: self.slippage,
                 limit_verify_ticks: self.backtest_fill_limits_assumption,
                 process_orders_on_close: self.process_orders_on_close,
-                margin_long: self.margin_long,
-                margin_short: self.margin_short,
+                margin_long: self.margin_long.or(default_margin),
+                margin_short: self.margin_short.or(default_margin),
                 timeframe: ctx.timeframe.clone(),
             };
 
@@ -211,6 +214,16 @@ fn syminfo_number<O: PineOutput>(ctx: &Interpreter<O>, name: &str) -> f64 {
         }
     }
     0.0
+}
+
+/// A string from `syminfo`, or empty when it is unknown.
+fn syminfo_text<O: PineOutput>(ctx: &Interpreter<O>, name: &str) -> String {
+    if let Some(Value::Object { fields, .. }) = ctx.get_variable("syminfo") {
+        if let Some(Value::String(text)) = fields.borrow().get(name) {
+            return text.clone();
+        }
+    }
+    String::new()
 }
 
 /// The current bar's `close`, used to size a default-qty order the way Pine
@@ -733,7 +746,7 @@ impl StrategyDefaultEntryQty {
 
 /// A trade's profit as a percentage of the capital it tied up at entry.
 fn profit_percent(trade: &Trade, close: f64) -> f64 {
-    let cost = trade.entry_price * trade.size.abs();
+    let cost = trade.cost();
     if cost == 0.0 {
         0.0
     } else {
@@ -893,7 +906,7 @@ fn register_opentrades<O: PineOutput>() -> Value<O> {
     // Capital the open trade ties up: entry price times absolute size.
     m.insert(
         "capital_held".into(),
-        trade_field(true, |t, _| Value::Number(t.entry_price * t.size.abs())),
+        trade_field(true, |t, _| Value::Number(t.cost())),
     );
     for name in [
         "entry_time",

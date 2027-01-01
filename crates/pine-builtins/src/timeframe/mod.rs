@@ -78,7 +78,7 @@ impl TimeframeChange {
 }
 
 /// The running script's `syminfo.timezone`, or UTC when there is none.
-fn exchange_timezone<O: PineOutput>(ctx: &Interpreter<O>) -> String {
+pub(crate) fn exchange_timezone<O: PineOutput>(ctx: &Interpreter<O>) -> String {
     let Some(Value::Object { fields, .. }) = ctx.get_variable("syminfo") else {
         return String::new();
     };

@@ -2,14 +2,26 @@
 //!
 //! Venue-independent — the only pluggable part is the [`FillModel`]. Trades are
 //! paired first-in-first-out: closing reduces the oldest open lots first, which
-//! is what `strategy.closedtrades` reports.
+//! is what `strategy.closedtrades` reports. An order that names an entry is
+//! sized by what that entry still has open, and under `close_entries_rule =
+//! "ANY"` also takes that entry's lots.
 
 use crate::{
     Broker, Commission, Direction, EntryFilter, Exit, FillModel, OcaType, Order, OrderKind,
     Position, RiskRule, RiskType, Sizing, Stats, Trade,
 };
+use chrono::{DateTime, Datelike};
+use chrono_tz::Tz;
 use pine_core::{Bar, Timeframe};
 use std::collections::HashMap;
+
+/// What one entry id still has open. The same as its lots under `"ANY"`; under
+/// FIFO the lots closed for it may be another entry's.
+struct Claim {
+    id: String,
+    size: f64,
+    price: f64,
+}
 
 pub struct BarBroker<F: FillModel> {
     fills: F,
@@ -25,9 +37,16 @@ pub struct BarBroker<F: FillModel> {
     /// Percent of a long / short position's value that equity must cover.
     margin_long: Option<f64>,
     margin_short: Option<f64>,
-    /// Smallest order size, to which a margin call's quantity is cut; 0 leaves
-    /// it as calculated.
+    /// Smallest order size, to which entries and a margin call's quantity are
+    /// cut; 0 leaves them as calculated.
     mincontract: f64,
+    /// Money per contract for each point of price (`syminfo.pointvalue`).
+    point: f64,
+    /// Closing orders that name an entry take that entry's lots, not the oldest.
+    close_any: bool,
+    /// Where the trading day starts at midnight.
+    timezone: Tz,
+    claims: Vec<Claim>,
     /// The chart timeframe the strategy runs on, for annualising its metrics.
     timeframe: Timeframe,
     /// Starting capital, kept so `strategy.netprofit` can be derived from the
@@ -65,8 +84,8 @@ pub struct BarBroker<F: FillModel> {
     /// flatten; these follow the settled equity after it.
     close_peak: f64,
     close_trough: f64,
-    /// The current trading day, as a UTC day bucket of `bar.time`.
-    day: Option<i64>,
+    /// The current trading day: the date of `bar.time` in `timezone`.
+    day: Option<i32>,
     /// Equity entering the current day (for the daily loss/win verdict).
     day_start_equity: f64,
     /// Highest equity seen so far today (for `max_intraday_loss`).
@@ -96,6 +115,10 @@ impl<F: FillModel> BarBroker<F> {
             margin_long: None,
             margin_short: None,
             mincontract: 0.0,
+            point: 1.0,
+            close_any: false,
+            timezone: Tz::UTC,
+            claims: Vec::new(),
             timeframe: Timeframe::default(),
             initial: initial_capital,
             cash: initial_capital,
@@ -160,6 +183,25 @@ impl<F: FillModel> BarBroker<F> {
         self
     }
 
+    /// A `value` of 0 or less means unknown, and counts as 1.
+    pub fn with_pointvalue(mut self, value: f64) -> Self {
+        if value > 0.0 {
+            self.point = value;
+        }
+        self
+    }
+
+    pub fn with_close_any(mut self, any: bool) -> Self {
+        self.close_any = any;
+        self
+    }
+
+    /// An IANA name; anything else leaves days in UTC.
+    pub fn with_timezone(mut self, name: &str) -> Self {
+        self.timezone = name.parse().unwrap_or(Tz::UTC);
+        self
+    }
+
     pub fn with_timeframe(mut self, timeframe: Timeframe) -> Self {
         self.timeframe = timeframe;
         self
@@ -176,24 +218,22 @@ impl<F: FillModel> BarBroker<F> {
         self.open.iter().map(|t| t.size).sum()
     }
 
-    /// Net signed size of the lots matching `target` (all lots if `None`).
+    /// Net signed size still open for entry `target` (the whole position if `None`).
     fn matched_size(&self, target: Option<&str>) -> f64 {
-        self.open
+        self.claims
             .iter()
-            .filter(|t| target.is_none_or(|id| t.entry_id == id))
-            .map(|t| t.size)
+            .filter(|c| target.is_none_or(|id| c.id == id))
+            .map(|c| c.size)
             .sum()
     }
 
-    /// Average entry price of the lots matching `target`, weighted by size.
+    /// Average entry price of what `target` has open, weighted by size.
     fn matched_avg(&self, target: Option<&str>) -> f64 {
         let (value, qty): (f64, f64) = self
-            .open
+            .claims
             .iter()
-            .filter(|t| target.is_none_or(|id| t.entry_id == id))
-            .fold((0.0, 0.0), |(v, q), t| {
-                (v + t.entry_price * t.size, q + t.size)
-            });
+            .filter(|c| target.is_none_or(|id| c.id == id))
+            .fold((0.0, 0.0), |(v, q), c| (v + c.price * c.size, q + c.size));
         if qty == 0.0 {
             0.0
         } else {
@@ -201,8 +241,24 @@ impl<F: FillModel> BarBroker<F> {
         }
     }
 
+    /// Take `qty` contracts off what `target` has open, oldest first.
+    fn release(&mut self, mut qty: f64, target: Option<&str>) {
+        for claim in &mut self.claims {
+            if qty <= 0.0 {
+                break;
+            }
+            if target.is_none_or(|id| claim.id == id) {
+                let taken = qty.min(claim.size.abs());
+                claim.size -= taken * claim.size.signum();
+                qty -= taken;
+            }
+        }
+        self.claims.retain(|c| c.size.abs() > 1e-9);
+    }
+
     fn commission_on(&self, qty: f64, price: f64) -> f64 {
-        self.commission.map_or(0.0, |c| c.charge(qty, price))
+        self.commission
+            .map_or(0.0, |c| c.charge(qty, price * self.point))
     }
 
     /// Apply a fill of `signed_qty` contracts at `price`: close opposing lots
@@ -220,10 +276,12 @@ impl<F: FillModel> BarBroker<F> {
         // Close opposing open lots, oldest first. A partial close records a
         // closed trade for the exited portion and leaves the rest open, as Pine
         // does, so `strategy.closedtrades` counts partial exits too.
+        let lots_of = target.filter(|_| self.close_any);
+        let mut released = 0.0;
         while signed_qty != 0.0 {
             let Some(index) = self.open.iter().position(|t| {
                 t.size.signum() != signed_qty.signum()
-                    && target.is_none_or(|want| t.entry_id == want)
+                    && lots_of.is_none_or(|want| t.entry_id == want)
             }) else {
                 break;
             };
@@ -234,7 +292,8 @@ impl<F: FillModel> BarBroker<F> {
             let entry_share = lot.commission * closed / lot.size.abs();
             let exit_share = order_commission * closed / order_qty_abs;
 
-            self.realized += (price - lot.entry_price) * closed_signed;
+            self.realized += (price - lot.entry_price) * closed_signed * self.point;
+            released += closed;
             signed_qty += closed_signed; // moves signed_qty toward zero
 
             let trade = Trade {
@@ -245,6 +304,7 @@ impl<F: FillModel> BarBroker<F> {
                 exit_price: Some(price),
                 exit_bar: Some(self.bar_index),
                 commission: entry_share + exit_share,
+                point_value: self.point,
             };
             self.stats.record_close(&trade);
             self.closed.push(trade);
@@ -257,9 +317,16 @@ impl<F: FillModel> BarBroker<F> {
             }
         }
 
+        self.release(released, target);
+
         // Whatever quantity is left opens a new lot — but only for an entry. A
         // targeted reduce never flips into a new position, so it stops here.
         if signed_qty != 0.0 && target.is_none() {
+            self.claims.push(Claim {
+                id: id.to_string(),
+                size: signed_qty,
+                price,
+            });
             self.open.push(Trade {
                 entry_id: id.to_string(),
                 size: signed_qty,
@@ -268,6 +335,7 @@ impl<F: FillModel> BarBroker<F> {
                 exit_price: None,
                 exit_bar: None,
                 commission: order_commission * signed_qty.abs() / order_qty_abs,
+                point_value: self.point,
             });
         }
     }
@@ -295,9 +363,10 @@ impl<F: FillModel> BarBroker<F> {
                 // was generated on; fall back to the fill price if unstamped.
                 let sizing_price = order.sizing_price.unwrap_or(price);
                 self.sizing
-                    .contracts(sizing_price, self.equity(sizing_price))
+                    .contracts(sizing_price * self.point, self.equity(sizing_price))
             }
         };
+        let requested = self.whole(requested);
         let net = self.net_size();
         let want = order.direction.sign() * requested;
         if order.reverses && net != 0.0 && net.signum() != order.direction.sign() {
@@ -306,6 +375,35 @@ impl<F: FillModel> BarBroker<F> {
         } else {
             want
         }
+    }
+
+    /// `qty` cut to a multiple of the smallest order size.
+    fn whole(&self, qty: f64) -> f64 {
+        if self.mincontract > 0.0 {
+            // The margin keeps 0.3 / 0.1 from losing a step.
+            (qty / self.mincontract + 1e-9).floor() * self.mincontract
+        } else {
+            qty
+        }
+    }
+
+    /// Whether the account could not carry the position `qty` would lead to,
+    /// at the price the order was sized on. A gap between that and the fill is
+    /// left to the margin calls.
+    fn unaffordable(&self, order: &Order, qty: f64, price: f64) -> bool {
+        let net = self.net_size();
+        let after = net + qty;
+        let grows = after.abs() > net.abs() || after * net < 0.0;
+        let percent = if after > 0.0 {
+            self.margin_long
+        } else {
+            self.margin_short
+        };
+        let Some(ratio) = percent.map(|p| p / 100.0).filter(|r| *r > 0.0) else {
+            return false;
+        };
+        let price = order.sizing_price.unwrap_or(price);
+        grows && after.abs() * price * self.point * ratio > self.equity(price) * (1.0 + 1e-9)
     }
 
     /// Evaluate every exit bracket against `bar`: for a matched position, fill
@@ -490,16 +588,13 @@ impl<F: FillModel> BarBroker<F> {
         self.halted_bar = Some(self.bar_index);
     }
 
-    /// Roll intraday state when `time` lands on a new UTC day, and settle the day
-    /// that just ended for `max_cons_loss_days`.
+    /// Roll intraday state when `time` lands on a new day in the symbol's
+    /// timezone, and settle the day that just ended for `max_cons_loss_days`.
     fn roll_day(&mut self, time: i64) {
-        // TODO: this buckets by the UTC calendar day. TradingView rolls the
-        // trading day at the exchange session start in `syminfo.timezone`, so the
-        // intraday rules (max_intraday_loss / max_intraday_filled_orders and the
-        // per-day P&L behind max_cons_loss_days) diverge for sub-daily
-        // equity/futures. Correct once the broker is given the symbol's timezone
-        // and session; UTC is exact for 24/7 (crypto) symbols.
-        let bucket = time.div_euclid(86_400_000);
+        // Midnight, not the session's open: right for stocks, extended hours
+        // included. A futures session that starts the evening before is split.
+        let bucket = DateTime::from_timestamp_millis(time)
+            .map_or(0, |at| at.with_timezone(&self.timezone).num_days_from_ce());
         match self.day {
             Some(current) if current == bucket => return,
             Some(_) => {
@@ -577,14 +672,12 @@ impl<F: FillModel> BarBroker<F> {
         if size == 0.0 || price <= 0.0 {
             return;
         }
-        let shortfall = size.abs() * price * ratio - self.equity(price);
+        let value = price * self.point;
+        let shortfall = size.abs() * value * ratio - self.equity(price);
         if shortfall <= 0.0 {
             return;
         }
-        let mut cover = shortfall / ratio / price;
-        if self.mincontract > 0.0 {
-            cover = (cover / self.mincontract).trunc() * self.mincontract;
-        }
+        let cover = self.whole(shortfall / ratio / value);
         let quantity = (cover * 4.0).min(size.abs());
         if quantity > 0.0 {
             self.apply_fill(-size.signum() * quantity, price, "Margin call", None);
@@ -705,7 +798,7 @@ impl<F: FillModel> BarBroker<F> {
             }
             if let Some(price) = self.fills.fill(&order, bar) {
                 let qty = self.clamp_to_max_position(&order, self.resolve_qty(&order, price));
-                if qty != 0.0 {
+                if qty != 0.0 && (order.reduce_only || !self.unaffordable(&order, qty, price)) {
                     self.apply_fill(qty, price, &order.id, order.close_target.as_deref());
                     self.apply_oca(&order, qty);
                     self.filled_today += 1;
@@ -809,7 +902,7 @@ impl<F: FillModel> Broker for BarBroker<F> {
         let unrealized: f64 = self
             .open
             .iter()
-            .map(|t| (price - t.entry_price) * t.size)
+            .map(|t| (price - t.entry_price) * t.size * self.point)
             .sum();
         self.cash + self.realized + unrealized
     }
@@ -1392,5 +1485,112 @@ mod tests {
         assert_eq!(b.backtest().equity, vec![10_005.0]);
         b.advance(&bar(1, 104.0, 104.0, 104.0, 104.0));
         assert_eq!(b.position().avg_price, 104.0);
+    }
+
+    fn pyramid_of_two(b: &mut BarBroker<PineFills>) {
+        for (i, (id, price)) in [("A", 100.0), ("B", 110.0)].iter().enumerate() {
+            b.submit(Order::market(*id, Direction::Long, Some(1.0)));
+            b.advance(&bar(i as u64, *price, *price, *price, *price));
+        }
+    }
+
+    #[test]
+    fn closing_an_entry_takes_the_oldest_lot_unless_the_rule_is_any() {
+        for (any, sold_from, left) in [(false, "A", "B"), (true, "B", "A")] {
+            let mut b = broker().with_pyramiding(2).with_close_any(any);
+            pyramid_of_two(&mut b);
+            b.submit(close("B"));
+            b.advance(&bar(2, 120.0, 120.0, 120.0, 120.0));
+            assert_eq!(b.closed_trades()[0].entry_id, sold_from);
+            assert_eq!(b.open_trades()[0].entry_id, left);
+
+            // B has nothing left to close, whichever lot went; A still has.
+            b.submit(close("B"));
+            b.advance(&bar(3, 120.0, 120.0, 120.0, 120.0));
+            assert_eq!(b.position().size, 1.0);
+            b.submit(close("A"));
+            b.advance(&bar(4, 120.0, 120.0, 120.0, 120.0));
+            assert!(b.position().is_flat());
+        }
+    }
+
+    #[test]
+    fn a_tick_stop_is_measured_from_its_own_entry_under_fifo() {
+        let mut b = broker().with_pyramiding(2).with_mintick(1.0);
+        pyramid_of_two(&mut b);
+        b.submit_exit(Exit {
+            loss_ticks: Some(5.0),
+            ..Exit::resting("X", Some("B".into()), None, None)
+        });
+        // 5 below B's 110, not below A's 100.
+        b.advance(&bar(2, 108.0, 108.0, 104.0, 104.0));
+        assert_eq!(b.closed_trades()[0].exit_price, Some(105.0));
+        assert_eq!(b.closed_trades()[0].entry_id, "A");
+    }
+
+    #[test]
+    fn entries_are_cut_to_the_smallest_order_size() {
+        let mut b = broker()
+            .with_sizing(Sizing::Cash(1_000.0))
+            .with_margin(None, None, 1.0);
+        b.submit(Order::market("L", Direction::Long, None));
+        b.advance(&bar(0, 300.0, 300.0, 300.0, 300.0));
+        assert_eq!(b.position().size, 3.0);
+
+        let mut b = broker().with_margin(None, None, 1.0);
+        b.submit(Order::market("L", Direction::Long, Some(0.5)));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        assert!(b.position().is_flat());
+    }
+
+    #[test]
+    fn an_entry_the_account_cannot_carry_is_not_filled() {
+        let mut b = broker().with_margin(Some(100.0), Some(100.0), 0.0);
+        b.submit(Order::market("L", Direction::Long, Some(101.0)));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        assert!(b.position().is_flat());
+
+        // All of the equity still fits.
+        let mut b = b.with_sizing(Sizing::PercentOfEquity(100.0));
+        b.submit(Order {
+            sizing_price: Some(100.0),
+            ..Order::market("L", Direction::Long, None)
+        });
+        b.advance(&bar(1, 100.0, 100.0, 100.0, 100.0));
+        assert_eq!(b.position().size, 100.0);
+    }
+
+    #[test]
+    fn a_point_of_price_is_worth_the_point_value() {
+        let mut b = broker()
+            .with_pointvalue(50.0)
+            .with_commission(Commission::Percent(0.1))
+            .with_sizing(Sizing::Cash(10_000.0));
+        // One contract is worth 100 x 50.
+        b.submit(Order::market("L", Direction::Long, None));
+        b.advance(&bar(0, 100.0, 100.0, 100.0, 100.0));
+        assert_eq!(b.position().size, 2.0);
+        assert_eq!(b.equity(101.0), 10_000.0 + 100.0 - 10.0);
+        b.submit(close("L"));
+        b.advance(&bar(1, 102.0, 102.0, 102.0, 102.0));
+        let trade = &b.closed_trades()[0];
+        assert_eq!(trade.cost(), 10_000.0);
+        assert!((trade.profit(0.0) - (200.0 - 10.0 - 10.2)).abs() < 1e-9);
+        assert!((b.equity(102.0) - 10_000.0 - trade.profit(0.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trading_days_follow_the_symbols_timezone() {
+        // 2026-01-05 23:00 and 2026-01-06 00:30 UTC: one evening in New York.
+        let (evening, night) = (1_767_654_000_000, 1_767_659_400_000);
+        for (zone, filled) in [("America/New_York", 1.0), ("", -1.0)] {
+            let mut b = broker().with_timezone(zone);
+            b.set_risk(RiskRule::MaxIntradayFilledOrders(1));
+            b.submit(Order::market("a", Direction::Long, Some(1.0)));
+            b.advance(&bar_at(0, evening, 100.0, 100.0, 100.0, 100.0));
+            b.submit(Order::market("b", Direction::Short, Some(1.0)));
+            b.advance(&bar_at(1, night, 100.0, 100.0, 100.0, 100.0));
+            assert_eq!(b.position().size, filled, "{zone}");
+        }
     }
 }

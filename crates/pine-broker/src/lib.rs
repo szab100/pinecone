@@ -319,13 +319,20 @@ pub struct Trade {
     pub exit_bar: Option<u64>,
     /// Commission on entry, plus exit once closed.
     pub commission: f64,
+    /// Money per contract for each point of price.
+    pub point_value: f64,
 }
 
 impl Trade {
     /// Realised profit once closed, or profit at `price` while open.
     pub fn profit(&self, price: f64) -> f64 {
         let exit = self.exit_price.unwrap_or(price);
-        (exit - self.entry_price) * self.size - self.commission
+        (exit - self.entry_price) * self.size * self.point_value - self.commission
+    }
+
+    /// What the position was worth when it was opened.
+    pub fn cost(&self) -> f64 {
+        self.entry_price * self.size.abs() * self.point_value
     }
 
     pub fn is_open(&self) -> bool {
@@ -477,6 +484,13 @@ pub struct BrokerConfig {
     pub margin_short: Option<f64>,
     /// The symbol's smallest order size, or 0 when unknown.
     pub mincontract: f64,
+    /// Money per contract for each point of price, or 0 when unknown.
+    pub pointvalue: f64,
+    /// Whether an order naming an entry closes that entry's lots
+    /// (`close_entries_rule = "ANY"`) rather than the oldest.
+    pub close_any: bool,
+    /// The symbol's timezone, which its trading days follow; empty means UTC.
+    pub timezone: String,
     /// The chart timeframe the strategy runs on.
     pub timeframe: Timeframe,
 }
@@ -518,7 +532,7 @@ pub struct Stats {
 impl Stats {
     pub fn record_close(&mut self, trade: &Trade) {
         let profit = trade.profit(0.0); // closed, so the price is ignored
-        let basis = trade.entry_price * trade.size.abs();
+        let basis = trade.cost();
         let ret = if basis != 0.0 {
             profit / basis * 100.0
         } else {
@@ -564,7 +578,10 @@ impl BrokerFactory for DefaultBrokerFactory {
             .with_pyramiding(config.pyramiding)
             .with_timeframe(config.timeframe.clone())
             .with_orders_on_close(config.process_orders_on_close)
-            .with_margin(config.margin_long, config.margin_short, config.mincontract);
+            .with_margin(config.margin_long, config.margin_short, config.mincontract)
+            .with_pointvalue(config.pointvalue)
+            .with_close_any(config.close_any)
+            .with_timezone(&config.timezone);
         if let Some(commission) = config.commission {
             broker = broker.with_commission(commission);
         }

@@ -8,4 +8,4 @@ if barstate.islast
 
 // Expected output:
 // 199000
-// 199999|0
+// 199999|-86400000

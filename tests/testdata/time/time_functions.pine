@@ -2,7 +2,8 @@
 indicator("time/time_functions")
 // Test time functions
 
-// Test with epoch (Jan 1, 1970 00:00:00 UTC)
+// Test with epoch: 19:00 on Wednesday, December 31, 1969 in New York, the
+// symbol's timezone, which the parts are read in.
 epoch = 0
 
 // Year at epoch
@@ -17,7 +18,7 @@ log.info(str.tostring(m1))
 d1 = dayofmonth(epoch)
 log.info(str.tostring(d1))
 
-// Day of week at epoch (Thursday = 5)
+// Day of week at epoch (Wednesday = 4)
 dow1 = dayofweek(epoch)
 log.info(str.tostring(dow1))
 
@@ -48,7 +49,7 @@ fortyfive_sec = 45000
 sec2 = second(fortyfive_sec)
 log.info(str.tostring(sec2))
 
-// Test with 1 day after epoch (Friday = 6)
+// Test with 1 day after epoch (Thursday = 5)
 one_day = 86400000
 dow2 = dayofweek(one_day)
 log.info(str.tostring(dow2))
@@ -58,16 +59,16 @@ log.info(str.tostring(weekofyear(epoch)))
 log.info(str.tostring(weekofyear(timestamp("2024-06-15"))))
 
 // Expected output:
-// 1970
-// 1
-// 1
-// 5
+// 1969
+// 12
+// 31
+// 4
+// 19
 // 0
 // 0
-// 0
-// 1
+// 20
 // 30
 // 45
-// 6
+// 5
 // 1
 // 24
