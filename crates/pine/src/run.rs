@@ -211,4 +211,31 @@ if bar_index == 1
         let backtest = run.broker.expect("strategy").backtest();
         assert_eq!(backtest.halted, None);
     }
+
+    #[test]
+    fn margin_is_full_by_default_from_v6() {
+        use crate::core::DefaultPineOutput;
+        use crate::ScriptBuilder;
+
+        // Ten times what the account holds: refused under 100% margin, filled
+        // when there is none.
+        for (version, declared, filled) in [
+            (5, "", true),
+            (6, "", false),
+            (6, ", margin_long = 0", true),
+        ] {
+            let source = format!(
+                "//@version={version}\nstrategy(\"t\", initial_capital = 100{declared})\n\
+                 if bar_index == 1\n    strategy.entry(\"L\", strategy.long, qty = 1000 / close)\n"
+            );
+            let run = ScriptBuilder::<DefaultPineOutput>::with_code(&source)
+                .with_data(crate::data::synthetic(5))
+                .compile()
+                .expect("compile")
+                .run()
+                .expect("run");
+            let trades = run.broker.expect("strategy").backtest().trades;
+            assert_eq!(!trades.is_empty(), filled, "v{version}{declared}");
+        }
+    }
 }
